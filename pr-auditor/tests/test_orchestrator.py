@@ -654,3 +654,90 @@ async def test_audit_diff_respects_policy_block_severities_and_captures_telemetr
 
     assert final_review.approve_recommended is True
     assert final_review.metrics is not None
+
+
+async def test_llm_client_retries_transient_429_errors_with_backoff() -> None:
+    from openai import RateLimitError
+
+    req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    rate_limit_resp = httpx.Response(429, request=req, headers={"Retry-After": "0"})
+    err = RateLimitError("Rate limited", response=rate_limit_resp, body=None)
+
+    valid_json = AgentReport(
+        agent_name="logic_agent",
+        findings=[],
+        test_gaps=[],
+    ).model_dump_json()
+    ok_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=valid_json, tool_calls=None))]
+    )
+
+    create_mock = AsyncMock(side_effect=[err, err, ok_resp])
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock))
+    )
+    cfg = Settings(
+        _env_file=None,
+        LLM_API_KEY="sk-proj-test",
+        LLM_MAX_RETRIES=3,
+        LLM_RETRY_BASE_DELAY=0.0,
+    )
+
+    report = await run_agent_with_tools(
+        system_prompt="Audit",
+        user_prompt="Diff",
+        response_model=AgentReport,
+        tools=None,
+        settings=cfg,
+        client=fake_client,
+    )
+    assert report.agent_name == "logic_agent"
+    assert create_mock.await_count == 3
+
+
+async def test_orchestrator_degrades_gracefully_on_single_agent_failure(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(_env_file=None, LLM_API_KEY="test-key", REPO_ROOT=tmp_path)
+    clean_synth = SynthesizedReview(
+        summary_markdown="Logic and tests agents found no defects.",
+        inline_findings=[],
+        suggested_tests=[],
+        approve_recommended=True,
+    )
+
+    with (
+        patch(
+            "app.orchestrator.security.analyze",
+            new=AsyncMock(side_effect=RuntimeError("Upstream 503 outage")),
+        ),
+        patch(
+            "app.orchestrator.logic.analyze",
+            new=AsyncMock(return_value=AgentReport(agent_name="logic_agent", findings=[])),
+        ),
+        patch(
+            "app.orchestrator.tests.analyze",
+            new=AsyncMock(return_value=AgentReport(agent_name="tests_agent", findings=[])),
+        ),
+        patch("app.orchestrator.run_agent_with_tools", new=AsyncMock(return_value=clean_synth)),
+    ):
+        review = await audit_diff(SAMPLE_DIFF, repo_root=tmp_path, settings=cfg)
+
+    # Fail-safe: partial audit must disable auto-approval and warn clearly.
+    assert review.approve_recommended is False
+    assert "Partial audit" in review.summary_markdown
+    assert review.metrics is not None
+    assert len(review.metrics.failed_agents) == 1
+    assert "security_agent" in review.metrics.failed_agents[0]
+
+
+async def test_orchestrator_raises_when_all_agents_fail(tmp_path: Path) -> None:
+    cfg = Settings(_env_file=None, LLM_API_KEY="test-key", REPO_ROOT=tmp_path)
+    boom = AsyncMock(side_effect=RuntimeError("Total outage"))
+    with (
+        patch("app.orchestrator.security.analyze", new=boom),
+        patch("app.orchestrator.logic.analyze", new=boom),
+        patch("app.orchestrator.tests.analyze", new=boom),
+        pytest.raises(RuntimeError, match="All specialist audit agents failed"),
+    ):
+        await audit_diff(SAMPLE_DIFF, repo_root=tmp_path, settings=cfg)

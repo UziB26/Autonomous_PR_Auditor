@@ -14,12 +14,42 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from anthropic import AsyncAnthropic
-from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError
+from anthropic import (
+    APIConnectionError as AnthropicConnectionError,
+)
+from anthropic import (
+    APIStatusError as AnthropicStatusError,
+)
+from anthropic import (
+    APITimeoutError as AnthropicTimeoutError,
+)
+from anthropic import (
+    AsyncAnthropic,
+)
+from anthropic import (
+    RateLimitError as AnthropicRateLimitError,
+)
+from openai import (
+    APIConnectionError as OpenAIConnectionError,
+)
+from openai import (
+    APIStatusError as OpenAIStatusError,
+)
+from openai import (
+    APITimeoutError as OpenAITimeoutError,
+)
+from openai import (
+    AsyncAzureOpenAI,
+    AsyncOpenAI,
+    BadRequestError,
+)
+from openai import (
+    RateLimitError as OpenAIRateLimitError,
+)
 from pydantic import BaseModel, ValidationError
 
 from app.config import ResolvedLLMConfig, Settings, get_settings
@@ -199,18 +229,93 @@ async def _execute_anthropic_tool_uses(
     return list(await asyncio.gather(*(_run_one(block) for block in tool_use_blocks)))
 
 
+_TRANSIENT_ERRORS = (
+    OpenAIRateLimitError,
+    OpenAIConnectionError,
+    OpenAITimeoutError,
+    AnthropicRateLimitError,
+    AnthropicConnectionError,
+    AnthropicTimeoutError,
+    TimeoutError,
+)
+
+
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    """Return True for transient 429 rate-limit, 5xx server, timeout, or connection errors."""
+    if isinstance(exc, _TRANSIENT_ERRORS):
+        return True
+    if isinstance(exc, (OpenAIStatusError, AnthropicStatusError)):
+        status_code = getattr(exc, "status_code", None)
+        return isinstance(status_code, int) and (status_code == 429 or status_code >= 500)
+    return False
+
+
+def _compute_retry_delay(exc: Exception, attempt: int, base_delay: float) -> float:
+    """Calculate exponential backoff delay, honoring Retry-After when supplied."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers:
+        retry_after = headers.get("retry-after") or headers.get("Retry-After")
+        if retry_after:
+            try:
+                parsed = float(retry_after)
+                if parsed >= 0:
+                    return min(parsed, 60.0)
+            except ValueError:
+                pass
+    return min(base_delay * (2**attempt), 60.0)
+
+
+async def _call_with_retry[R](
+    coro_factory: Callable[[], Awaitable[R]],
+    *,
+    max_retries: int,
+    base_delay: float,
+) -> R:
+    """Execute an async LLM request with exponential backoff on transient 429/5xx errors."""
+    for attempt in range(max_retries + 1):
+        try:
+            return await coro_factory()
+        except Exception as exc:
+            if attempt >= max_retries or not _is_retryable_llm_error(exc):
+                raise
+            delay = _compute_retry_delay(exc, attempt, base_delay)
+            logger.warning(
+                "Transient LLM error (%s: %s); retrying attempt %d/%d in %.2fs.",
+                type(exc).__name__,
+                exc,
+                attempt + 1,
+                max_retries,
+                delay,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+    raise RuntimeError("Retry loop terminated unexpectedly.")
+
+
 async def _create_openai_completion(
     openai_client: AsyncOpenAI,
     request_kwargs: dict[str, Any],
+    *,
+    max_retries: int = 3,
+    base_delay: float = 1.0,
 ) -> Any:
-    """Invoke OpenAI chat completions with graceful fallback if response_format is rejected."""
+    """Invoke OpenAI chat completions with transient retries and response_format fallback."""
     try:
-        return await openai_client.chat.completions.create(**request_kwargs)
+        return await _call_with_retry(
+            lambda: openai_client.chat.completions.create(**request_kwargs),
+            max_retries=max_retries,
+            base_delay=base_delay,
+        )
     except BadRequestError as exc:
         if "response_format" in str(exc).lower() and "response_format" in request_kwargs:
             logger.debug("Provider rejected response_format; retrying without response_format.")
             fallback_kwargs = {k: v for k, v in request_kwargs.items() if k != "response_format"}
-            return await openai_client.chat.completions.create(**fallback_kwargs)
+            return await _call_with_retry(
+                lambda: openai_client.chat.completions.create(**fallback_kwargs),
+                max_retries=max_retries,
+                base_delay=base_delay,
+            )
         raise
 
 
@@ -275,6 +380,8 @@ async def _run_openai_loop[T: BaseModel](
     max_iterations: int,
     temperature: float,
     client: AsyncOpenAI | None,
+    max_retries: int = 3,
+    retry_base_delay: float = 1.0,
     telemetry_stage: str | None = None,
     telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> T:
@@ -310,7 +417,12 @@ async def _run_openai_loop[T: BaseModel](
                 else:
                     request_kwargs["response_format"] = {"type": "json_object"}
 
-                response = await _create_openai_completion(openai_client, request_kwargs)
+                response = await _create_openai_completion(
+                    openai_client,
+                    request_kwargs,
+                    max_retries=max_retries,
+                    base_delay=retry_base_delay,
+                )
                 llm_calls += 1
                 in_tok, out_tok = _extract_usage_tokens(response)
                 total_in_tokens += in_tok
@@ -377,7 +489,12 @@ async def _run_openai_loop[T: BaseModel](
                     }
                     if use_temp:
                         retry_kwargs["temperature"] = 0.0
-                    retry_response = await _create_openai_completion(openai_client, retry_kwargs)
+                    retry_response = await _create_openai_completion(
+                        openai_client,
+                        retry_kwargs,
+                        max_retries=max_retries,
+                        base_delay=retry_base_delay,
+                    )
                     llm_calls += 1
                     in_tok, out_tok = _extract_usage_tokens(retry_response)
                     total_in_tokens += in_tok
@@ -441,6 +558,8 @@ async def _run_anthropic_loop[T: BaseModel](
     max_iterations: int,
     temperature: float,
     client: AsyncAnthropic | None,
+    max_retries: int = 3,
+    retry_base_delay: float = 1.0,
     telemetry_stage: str | None = None,
     telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> T:
@@ -470,7 +589,11 @@ async def _run_anthropic_loop[T: BaseModel](
                 if allow_tools:
                     request_kwargs["tools"] = anthropic_tools
 
-                response = await anthropic_client.messages.create(**request_kwargs)
+                response = await _call_with_retry(
+                    lambda kwargs=request_kwargs: anthropic_client.messages.create(**kwargs),
+                    max_retries=max_retries,
+                    base_delay=retry_base_delay,
+                )
                 llm_calls += 1
                 in_tok, out_tok = _extract_usage_tokens(response)
                 total_in_tokens += in_tok
@@ -540,12 +663,17 @@ async def _run_anthropic_loop[T: BaseModel](
                             ),
                         }
                     )
-                    retry_response = await anthropic_client.messages.create(
-                        model=resolved.model,
-                        max_tokens=resolved.max_tokens,
-                        system=full_system_prompt,
-                        messages=list(messages),
-                        temperature=0.0,
+                    retry_msg_kwargs = {
+                        "model": resolved.model,
+                        "max_tokens": resolved.max_tokens,
+                        "system": full_system_prompt,
+                        "messages": list(messages),
+                        "temperature": 0.0,
+                    }
+                    retry_response = await _call_with_retry(
+                        lambda kwargs=retry_msg_kwargs: anthropic_client.messages.create(**kwargs),
+                        max_retries=max_retries,
+                        base_delay=retry_base_delay,
                     )
                     llm_calls += 1
                     in_tok, out_tok = _extract_usage_tokens(retry_response)
@@ -606,6 +734,8 @@ async def run_agent_with_tools[T: BaseModel](
             max_iterations=cfg.MAX_TOOL_ITERATIONS,
             temperature=temperature,
             client=client,
+            max_retries=cfg.LLM_MAX_RETRIES,
+            retry_base_delay=cfg.LLM_RETRY_BASE_DELAY,
             telemetry_stage=telemetry_stage,
             telemetry_sink=telemetry_sink,
         )
@@ -619,6 +749,8 @@ async def run_agent_with_tools[T: BaseModel](
         max_iterations=cfg.MAX_TOOL_ITERATIONS,
         temperature=temperature,
         client=client,
+        max_retries=cfg.LLM_MAX_RETRIES,
+        retry_base_delay=cfg.LLM_RETRY_BASE_DELAY,
         telemetry_stage=telemetry_stage,
         telemetry_sink=telemetry_sink,
     )

@@ -433,35 +433,63 @@ async def audit_diff(
     )
     blocking_set = set(repo_policy.block_on_severities)
 
-    security_report, logic_report, tests_report = await asyncio.gather(
-        security.analyze(
-            filtered.diff_text,
-            filtered.changed_files,
-            tool_registry,
-            settings=cfg,
-            custom_rules=repo_policy.custom_rules,
-            telemetry_sink=telemetry_sink,
+    specialist_specs = [
+        (
+            "security_agent",
+            security.analyze(
+                filtered.diff_text,
+                filtered.changed_files,
+                tool_registry,
+                settings=cfg,
+                custom_rules=repo_policy.custom_rules,
+                telemetry_sink=telemetry_sink,
+            ),
         ),
-        logic.analyze(
-            filtered.diff_text,
-            filtered.changed_files,
-            tool_registry,
-            settings=cfg,
-            custom_rules=repo_policy.custom_rules,
-            telemetry_sink=telemetry_sink,
+        (
+            "logic_agent",
+            logic.analyze(
+                filtered.diff_text,
+                filtered.changed_files,
+                tool_registry,
+                settings=cfg,
+                custom_rules=repo_policy.custom_rules,
+                telemetry_sink=telemetry_sink,
+            ),
         ),
-        tests.analyze(
-            filtered.diff_text,
-            filtered.changed_files,
-            tool_registry,
-            settings=cfg,
-            custom_rules=repo_policy.custom_rules,
-            telemetry_sink=telemetry_sink,
+        (
+            "tests_agent",
+            tests.analyze(
+                filtered.diff_text,
+                filtered.changed_files,
+                tool_registry,
+                settings=cfg,
+                custom_rules=repo_policy.custom_rules,
+                telemetry_sink=telemetry_sink,
+            ),
         ),
+    ]
+
+    raw_results = await asyncio.gather(
+        *(coro for _, coro in specialist_specs),
+        return_exceptions=True,
     )
 
+    successful_reports: list[AgentReport] = []
+    failed_agents: list[str] = []
+    for (agent_name, _), result in zip(specialist_specs, raw_results, strict=True):
+        if isinstance(result, BaseException):
+            logger.error("Specialist agent %s failed: %s", agent_name, result)
+            failed_agents.append(f"{agent_name}: {type(result).__name__}: {result}")
+        else:
+            successful_reports.append(result)
+
+    if not successful_reports:
+        raise RuntimeError(
+            "All specialist audit agents failed: " + "; ".join(failed_agents)
+        )
+
     review = await synthesize_reports(
-        [security_report, logic_report, tests_report],
+        successful_reports,
         filtered.changed_files,
         settings=cfg,
         min_confidence=effective_threshold,
@@ -470,6 +498,12 @@ async def audit_diff(
     )
 
     budget_notes: list[str] = []
+    if failed_agents:
+        failed_names = ", ".join(f"`{entry.split(':', 1)[0]}`" for entry in failed_agents)
+        budget_notes.append(
+            f"> [!WARNING]\n> **Partial audit:** {failed_names} failed to complete. "
+            "Auto-approval has been disabled until a full audit succeeds."
+        )
     if filtered.skipped_files:
         preview = ", ".join(f"`{p}`" for p in filtered.skipped_files[:8])
         extra = (
@@ -488,14 +522,19 @@ async def audit_diff(
 
     summary_markdown = review.summary_markdown
     if budget_notes:
-        summary_markdown = f"{summary_markdown.strip()}\n\n" + "\n".join(budget_notes)
+        summary_markdown = f"{summary_markdown.strip()}\n\n" + "\n\n".join(budget_notes)
 
     metrics = AuditMetrics(
         total_duration_seconds=round(time.perf_counter() - started, 2),
         skipped_files=filtered.skipped_files,
         truncated_files=filtered.truncated_files,
+        failed_agents=failed_agents,
         agents=telemetry_sink,
     )
     return review.model_copy(
-        update={"summary_markdown": summary_markdown, "metrics": metrics}
+        update={
+            "summary_markdown": summary_markdown,
+            "approve_recommended": False if failed_agents else review.approve_recommended,
+            "metrics": metrics,
+        }
     )

@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     LLM_MODEL: str = ""
     LLM_API_VERSION: str = "2024-10-21"
     LLM_MAX_TOKENS: int = Field(default=4096, ge=256, le=65536)
+    LLM_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
+    LLM_RETRY_BASE_DELAY: float = Field(default=1.0, ge=0.0, le=30.0)
 
     # Optional standard vendor env var fallbacks (used only if LLM_API_KEY is unset)
     OPENAI_API_KEY: str = ""

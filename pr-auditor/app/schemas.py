@@ -125,6 +125,7 @@ class AuditMetrics(BaseModel):
     total_duration_seconds: float = Field(default=0.0, ge=0.0)
     skipped_files: list[str] = Field(default_factory=list)
     truncated_files: list[str] = Field(default_factory=list)
+    failed_agents: list[str] = Field(default_factory=list)
     agents: list[AgentTelemetry] = Field(default_factory=list)
 
     @property
