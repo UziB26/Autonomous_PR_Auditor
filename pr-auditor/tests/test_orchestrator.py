@@ -314,11 +314,16 @@ def test_provider_auto_detection_from_keys_models_and_urls() -> None:
     assert ant.protocol == "anthropic"
     assert ant.model.startswith("claude")
 
-    # Gemini via key prefix
+    # Gemini via AI Studio (AIza) or Cloud/Express (AQ.) key prefix
     gem = Settings(_env_file=None, LLM_API_KEY="AIzaSyTestKey").resolve_llm_config()
     assert gem.provider == "gemini"
     assert gem.protocol == "openai_compat"
     assert gem.base_url == "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+    gem_aq = Settings(_env_file=None, LLM_API_KEY="AQ.TestKey123").resolve_llm_config()
+    assert gem_aq.provider == "gemini"
+    assert gem_aq.protocol == "openai_compat"
+    assert gem_aq.base_url == "https://generativelanguage.googleapis.com/v1beta/openai/"
 
     # OpenAI via key prefix
     oai = Settings(_env_file=None, LLM_API_KEY="sk-proj-test-key").resolve_llm_config()

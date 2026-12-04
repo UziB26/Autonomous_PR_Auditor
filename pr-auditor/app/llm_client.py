@@ -212,6 +212,43 @@ async def _create_openai_completion(
         raise
 
 
+def _serialize_openai_assistant_message(message: Any, tool_calls: list[Any]) -> dict[str, Any]:
+    """Serialize an OpenAI-compatible assistant tool-call message preserving provider extras.
+
+    Preserves provider-specific metadata such as Gemini ``extra_content.google.thought_signature``
+    and DeepSeek ``reasoning_content`` required for multi-turn tool calling.
+    """
+    if hasattr(message, "model_dump"):
+        dumped: dict[str, Any] = message.model_dump(exclude_none=True)
+        dumped.setdefault("role", "assistant")
+        return dumped
+
+    serialized_calls: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        entry: dict[str, Any] = {
+            "id": tc.id,
+            "type": "function",
+            "function": {
+                "name": tc.function.name,
+                "arguments": tc.function.arguments or "{}",
+            },
+        }
+        extra_content = getattr(tc, "extra_content", None)
+        if extra_content is not None:
+            entry["extra_content"] = extra_content
+        serialized_calls.append(entry)
+
+    payload: dict[str, Any] = {
+        "role": "assistant",
+        "content": message.content or "",
+        "tool_calls": serialized_calls,
+    }
+    msg_extra = getattr(message, "extra_content", None)
+    if msg_extra is not None:
+        payload["extra_content"] = msg_extra
+    return payload
+
+
 async def _run_openai_loop[T: BaseModel](
     *,
     resolved: ResolvedLLMConfig,
@@ -253,23 +290,7 @@ async def _run_openai_loop[T: BaseModel](
             tool_calls = getattr(message, "tool_calls", None) or []
 
             if allow_tools and tool_calls and tools is not None:
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": message.content or "",
-                        "tool_calls": [
-                            {
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.function.name,
-                                    "arguments": tc.function.arguments or "{}",
-                                },
-                            }
-                            for tc in tool_calls
-                        ],
-                    }
-                )
+                messages.append(_serialize_openai_assistant_message(message, tool_calls))
                 messages.extend(await _execute_openai_tool_calls(tool_calls, tools))
 
                 if iteration == max_iterations - 1:

@@ -135,7 +135,7 @@ class Settings(BaseSettings):
                 return "anthropic"
             if key.startswith("sk-or-"):
                 return "openrouter"
-            if key.startswith("AIza"):
+            if key.startswith(("AIza", "AQ.")):
                 return "gemini"
             if key.startswith("sk-proj-"):
                 return "openai"
