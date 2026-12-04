@@ -119,6 +119,10 @@ async def test_tool_registry_schemas_and_safe_execution(sample_repo: Path) -> No
     names = {entry["function"]["name"] for entry in schemas}
     assert names == {"search_symbol", "read_file_lines", "git_blame_or_log"}
 
+    anthropic_schemas = registry.get_anthropic_schemas()
+    assert {entry["name"] for entry in anthropic_schemas} == names
+    assert all("input_schema" in entry for entry in anthropic_schemas)
+
     ok_result = await registry.execute(
         tool_call_id="call_1",
         name="read_file_lines",

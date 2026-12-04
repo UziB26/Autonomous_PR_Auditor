@@ -1,4 +1,13 @@
-"""Async LLM client wrapper supporting bounded tool-calling and strict Pydantic v2 JSON outputs."""
+"""Unified async LLM client supporting OpenAI-compatible, Anthropic, and Azure providers.
+
+Features:
+- Automatic provider routing via ``Settings.resolve_llm_config()`` (OpenAI/Codex, Anthropic
+  Claude, Google Gemini, DeepSeek, OpenRouter, Azure OpenAI, Ollama, and enterprise gateways).
+- Bounded concurrent tool-calling loops (``asyncio.gather`` up to ``MAX_TOOL_ITERATIONS``).
+- Strict Pydantic v2 structured JSON output validation with 1 automatic self-correction retry.
+- Graceful handling of reasoning models (omitting unsupported ``temperature``) and providers
+  that reject ``response_format``.
+"""
 
 import asyncio
 import json
@@ -8,53 +17,124 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from openai import AsyncOpenAI
+from anthropic import AsyncAnthropic
+from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError
 from pydantic import BaseModel, ValidationError
 
-from app.config import Settings, get_settings
+from app.config import ResolvedLLMConfig, Settings, get_settings
 from app.tools import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?```", re.DOTALL | re.IGNORECASE)
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5")
 
 
 def _extract_json_payload(raw_content: str) -> str:
-    """Strip optional markdown code fences around a JSON payload."""
+    """Extract a raw JSON object string from optional markdown fences or surrounding prose."""
     stripped = raw_content.strip()
-    match = _CODE_FENCE_RE.match(stripped)
-    if match:
-        return match.group(1).strip()
+    if not stripped:
+        return stripped
+
+    fence_match = _CODE_FENCE_RE.search(stripped)
+    if fence_match:
+        return fence_match.group(1).strip()
+
+    if stripped.startswith("{") and stripped.endswith("}"):
+        return stripped
+
+    # Defensive extraction for providers (e.g. Claude / local models) that prepend brief prose.
+    first_brace = stripped.find("{")
+    last_brace = stripped.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        return stripped[first_brace : last_brace + 1]
     return stripped
+
+
+def _supports_temperature(model_name: str) -> bool:
+    """Return False for OpenAI reasoning models that reject explicit temperature values."""
+    normalized = model_name.strip().lower().split("/")[-1]
+    return not normalized.startswith(_REASONING_MODEL_PREFIXES)
+
+
+def _build_system_prompt(system_prompt: str, response_model: type[BaseModel]) -> str:
+    """Append strict JSON Schema instructions to a specialist or synthesizer system prompt."""
+    schema_json = json.dumps(response_model.model_json_schema(), indent=2)
+    return (
+        f"{system_prompt.strip()}\n\n"
+        "STRICT OUTPUT REQUIREMENT:\n"
+        "When you are ready to provide your final answer (without calling further tools), "
+        "respond ONLY with a single valid JSON object conforming strictly to this JSON Schema "
+        "(no prose, no markdown outside JSON):\n"
+        f"{schema_json}"
+    )
 
 
 @asynccontextmanager
 async def _resolve_openai_client(
-    settings: Settings,
+    resolved: ResolvedLLMConfig,
     client: AsyncOpenAI | None = None,
 ) -> AsyncIterator[AsyncOpenAI]:
-    """Yield an injected AsyncOpenAI client or manage a scoped one from settings."""
+    """Yield an injected AsyncOpenAI/AsyncAzureOpenAI client or manage a scoped one."""
     if client is not None:
         yield client
         return
 
-    if not settings.LLM_API_KEY:
+    if not resolved.api_key:
         raise ValueError(
-            "LLM_API_KEY is not configured. Set LLM_API_KEY in your environment or .env file."
+            f"API key is not configured for provider {resolved.provider!r}. "
+            "Set LLM_API_KEY (or the provider's standard env var) in your .env file."
         )
 
+    if resolved.protocol == "azure":
+        if not resolved.base_url:
+            raise ValueError(
+                "LLM_BASE_URL (Azure endpoint, e.g. https://<resource>.openai.azure.com) "
+                "is required when LLM_PROVIDER=azure."
+            )
+        async with AsyncAzureOpenAI(
+            api_key=resolved.api_key,
+            azure_endpoint=resolved.base_url,
+            api_version=resolved.api_version,
+        ) as azure_client:
+            yield azure_client
+        return
+
     async with AsyncOpenAI(
-        api_key=settings.LLM_API_KEY,
-        base_url=settings.LLM_BASE_URL,
+        api_key=resolved.api_key,
+        base_url=resolved.base_url,
     ) as managed_client:
         yield managed_client
 
 
-async def _execute_tool_calls(
+@asynccontextmanager
+async def _resolve_anthropic_client(
+    resolved: ResolvedLLMConfig,
+    client: AsyncAnthropic | None = None,
+) -> AsyncIterator[AsyncAnthropic]:
+    """Yield an injected AsyncAnthropic client or manage a scoped one."""
+    if client is not None:
+        yield client
+        return
+
+    if not resolved.api_key:
+        raise ValueError(
+            "Anthropic API key is not configured. Set LLM_API_KEY or ANTHROPIC_API_KEY in .env."
+        )
+
+    kwargs: dict[str, Any] = {"api_key": resolved.api_key}
+    if resolved.base_url:
+        kwargs["base_url"] = resolved.base_url
+
+    async with AsyncAnthropic(**kwargs) as managed_client:
+        yield managed_client
+
+
+async def _execute_openai_tool_calls(
     tool_calls: list[Any],
     tools: ToolRegistry,
 ) -> list[dict[str, Any]]:
-    """Run all requested tool calls concurrently and format OpenAI tool-role messages."""
+    """Run OpenAI tool_calls concurrently and format OpenAI tool-role messages."""
 
     async def _run_one(tc: Any) -> dict[str, Any]:
         fn_name = tc.function.name
@@ -64,12 +144,11 @@ async def _execute_tool_calls(
             if not isinstance(parsed_args, dict):
                 raise ValueError("Tool arguments must decode to a JSON object.")
         except (json.JSONDecodeError, ValueError) as exc:
-            content = f"Invalid JSON arguments for tool {fn_name!r}: {exc}"
             return {
                 "role": "tool",
                 "tool_call_id": tc.id,
                 "name": fn_name,
-                "content": content,
+                "content": f"Invalid JSON arguments for tool {fn_name!r}: {exc}",
             }
 
         result = await tools.execute(
@@ -87,81 +166,111 @@ async def _execute_tool_calls(
     return list(await asyncio.gather(*(_run_one(tc) for tc in tool_calls)))
 
 
-async def run_agent_with_tools[T: BaseModel](
+async def _execute_anthropic_tool_uses(
+    tool_use_blocks: list[Any],
+    tools: ToolRegistry,
+) -> list[dict[str, Any]]:
+    """Run Anthropic tool_use blocks concurrently and format Anthropic tool_result blocks."""
+
+    async def _run_one(block: Any) -> dict[str, Any]:
+        block_input = getattr(block, "input", {}) or {}
+        if not isinstance(block_input, dict):
+            return {
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": f"Invalid arguments for tool {block.name!r}: expected JSON object.",
+                "is_error": True,
+            }
+
+        result = await tools.execute(
+            tool_call_id=block.id,
+            name=block.name,
+            arguments=block_input,
+        )
+        return {
+            "type": "tool_result",
+            "tool_use_id": result.tool_call_id,
+            "content": result.output,
+            "is_error": result.is_error,
+        }
+
+    return list(await asyncio.gather(*(_run_one(block) for block in tool_use_blocks)))
+
+
+async def _create_openai_completion(
+    openai_client: AsyncOpenAI,
+    request_kwargs: dict[str, Any],
+) -> Any:
+    """Invoke OpenAI chat completions with graceful fallback if response_format is rejected."""
+    try:
+        return await openai_client.chat.completions.create(**request_kwargs)
+    except BadRequestError as exc:
+        if "response_format" in str(exc).lower() and "response_format" in request_kwargs:
+            logger.debug("Provider rejected response_format; retrying without response_format.")
+            fallback_kwargs = {k: v for k, v in request_kwargs.items() if k != "response_format"}
+            return await openai_client.chat.completions.create(**fallback_kwargs)
+        raise
+
+
+async def _run_openai_loop[T: BaseModel](
     *,
-    system_prompt: str,
+    resolved: ResolvedLLMConfig,
+    full_system_prompt: str,
     user_prompt: str,
     response_model: type[T],
-    tools: ToolRegistry | None = None,
-    settings: Settings | None = None,
-    client: AsyncOpenAI | None = None,
-    temperature: float = 0.1,
+    tools: ToolRegistry | None,
+    max_iterations: int,
+    temperature: float,
+    client: AsyncOpenAI | None,
 ) -> T:
-    """Run an async LLM agent with bounded tool-calling and strict structured JSON validation.
-
-    Executes up to ``MAX_TOOL_ITERATIONS`` tool-calling rounds concurrently via
-    ``asyncio.gather`` and validates the final assistant payload against ``response_model``
-    with 1 automatic retry if JSON or schema validation fails.
-    """
-    cfg = settings or get_settings()
-    schema_json = json.dumps(response_model.model_json_schema(), indent=2)
-
-    full_system_prompt = (
-        f"{system_prompt.strip()}\n\n"
-        "STRICT OUTPUT REQUIREMENT:\n"
-        "When you are ready to provide your final answer (without calling further tools), "
-        "respond ONLY with a single valid JSON object conforming strictly to this JSON Schema "
-        "(no prose, no markdown outside JSON):\n"
-        f"{schema_json}"
-    )
-
+    """Execute bounded tool loop + 1-retry validation over OpenAI-compatible or Azure APIs."""
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": full_system_prompt},
         {"role": "user", "content": user_prompt},
     ]
-
     openai_tools = tools.get_openai_schemas() if tools is not None else None
-    max_iterations = cfg.MAX_TOOL_ITERATIONS
+    use_temp = _supports_temperature(resolved.model)
 
-    async with _resolve_openai_client(cfg, client=client) as openai_client:
+    async with _resolve_openai_client(resolved, client=client) as openai_client:
         final_content: str | None = None
 
         for iteration in range(max_iterations + 1):
             allow_tools = openai_tools is not None and iteration < max_iterations
             request_kwargs: dict[str, Any] = {
-                "model": cfg.LLM_MODEL,
-                "messages": messages,
-                "temperature": temperature,
+                "model": resolved.model,
+                "messages": list(messages),
             }
+            if use_temp:
+                request_kwargs["temperature"] = temperature
             if allow_tools:
                 request_kwargs["tools"] = openai_tools
                 request_kwargs["tool_choice"] = "auto"
             else:
                 request_kwargs["response_format"] = {"type": "json_object"}
 
-            response = await openai_client.chat.completions.create(**request_kwargs)
+            response = await _create_openai_completion(openai_client, request_kwargs)
             message = response.choices[0].message
             tool_calls = getattr(message, "tool_calls", None) or []
 
             if allow_tools and tool_calls and tools is not None:
-                assistant_msg: dict[str, Any] = {
-                    "role": "assistant",
-                    "content": message.content or "",
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments or "{}",
-                            },
-                        }
-                        for tc in tool_calls
-                    ],
-                }
-                messages.append(assistant_msg)
-                tool_messages = await _execute_tool_calls(tool_calls, tools)
-                messages.extend(tool_messages)
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": message.content or "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.function.name,
+                                    "arguments": tc.function.arguments or "{}",
+                                },
+                            }
+                            for tc in tool_calls
+                        ],
+                    }
+                )
+                messages.extend(await _execute_openai_tool_calls(tool_calls, tools))
 
                 if iteration == max_iterations - 1:
                     messages.append(
@@ -182,7 +291,6 @@ async def run_agent_with_tools[T: BaseModel](
         if final_content is None:
             raise RuntimeError("LLM agent loop exited without producing a final response.")
 
-        # Validate structured JSON with 1 automatic self-correction retry on failure.
         last_error: ValidationError | None = None
         candidate_json = _extract_json_payload(final_content)
 
@@ -210,15 +318,192 @@ async def run_agent_with_tools[T: BaseModel](
                         ),
                     }
                 )
-                retry_response = await openai_client.chat.completions.create(
-                    model=cfg.LLM_MODEL,
-                    messages=messages,
-                    temperature=0.0,
-                    response_format={"type": "json_object"},
-                )
+                retry_kwargs: dict[str, Any] = {
+                    "model": resolved.model,
+                    "messages": list(messages),
+                    "response_format": {"type": "json_object"},
+                }
+                if use_temp:
+                    retry_kwargs["temperature"] = 0.0
+                retry_response = await _create_openai_completion(openai_client, retry_kwargs)
                 retry_content = retry_response.choices[0].message.content or ""
                 candidate_json = _extract_json_payload(retry_content)
 
         raise ValueError(
             f"LLM failed to produce valid {response_model.__name__} JSON after retry: {last_error}"
         ) from last_error
+
+
+def _serialize_anthropic_blocks(blocks: list[Any]) -> list[dict[str, Any]]:
+    """Convert Anthropic SDK content blocks into JSON-serializable message dicts."""
+    serialized: list[dict[str, Any]] = []
+    for block in blocks:
+        block_type = getattr(block, "type", None)
+        if block_type == "text":
+            serialized.append({"type": "text", "text": getattr(block, "text", "")})
+        elif block_type == "tool_use":
+            serialized.append(
+                {
+                    "type": "tool_use",
+                    "id": block.id,
+                    "name": block.name,
+                    "input": getattr(block, "input", {}) or {},
+                }
+            )
+    return serialized
+
+
+def _extract_anthropic_text(blocks: list[Any]) -> str:
+    """Concatenate all text blocks from an Anthropic Messages response."""
+    return "\n".join(
+        getattr(block, "text", "") for block in blocks if getattr(block, "type", None) == "text"
+    ).strip()
+
+
+async def _run_anthropic_loop[T: BaseModel](
+    *,
+    resolved: ResolvedLLMConfig,
+    full_system_prompt: str,
+    user_prompt: str,
+    response_model: type[T],
+    tools: ToolRegistry | None,
+    max_iterations: int,
+    temperature: float,
+    client: AsyncAnthropic | None,
+) -> T:
+    """Execute bounded tool loop + 1-retry validation over Anthropic's native Messages API."""
+    messages: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
+    anthropic_tools = tools.get_anthropic_schemas() if tools is not None else None
+
+    async with _resolve_anthropic_client(resolved, client=client) as anthropic_client:
+        final_content: str | None = None
+
+        for iteration in range(max_iterations + 1):
+            allow_tools = anthropic_tools is not None and iteration < max_iterations
+            request_kwargs: dict[str, Any] = {
+                "model": resolved.model,
+                "max_tokens": resolved.max_tokens,
+                "system": full_system_prompt,
+                "messages": list(messages),
+                "temperature": temperature,
+            }
+            if allow_tools:
+                request_kwargs["tools"] = anthropic_tools
+
+            response = await anthropic_client.messages.create(**request_kwargs)
+            content_blocks = list(getattr(response, "content", None) or [])
+            tool_use_blocks = [b for b in content_blocks if getattr(b, "type", None) == "tool_use"]
+
+            if allow_tools and tool_use_blocks and tools is not None:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": _serialize_anthropic_blocks(content_blocks),
+                    }
+                )
+                tool_results = await _execute_anthropic_tool_uses(tool_use_blocks, tools)
+                if iteration == max_iterations - 1:
+                    tool_results.append(
+                        {
+                            "type": "text",
+                            "text": (
+                                "You have reached the maximum number of tool calls. "
+                                "Now return ONLY the final JSON object matching the schema."
+                            ),
+                        }
+                    )
+                messages.append({"role": "user", "content": tool_results})
+                continue
+
+            final_content = _extract_anthropic_text(content_blocks)
+            messages.append({"role": "assistant", "content": final_content})
+            break
+
+        if final_content is None:
+            raise RuntimeError("Anthropic agent loop exited without producing a final response.")
+
+        last_error: ValidationError | None = None
+        candidate_json = _extract_json_payload(final_content)
+
+        for attempt in range(2):
+            try:
+                return response_model.model_validate_json(candidate_json)
+            except ValidationError as exc:
+                last_error = exc
+                if attempt == 1:
+                    break
+
+                logger.warning(
+                    "Structured output validation failed for %s on Anthropic (retrying once): %s",
+                    response_model.__name__,
+                    exc,
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous JSON output failed strict Pydantic schema validation:\n"
+                            f"{exc}\n\n"
+                            "Fix all schema errors and respond ONLY with a valid JSON object "
+                            "matching the schema."
+                        ),
+                    }
+                )
+                retry_response = await anthropic_client.messages.create(
+                    model=resolved.model,
+                    max_tokens=resolved.max_tokens,
+                    system=full_system_prompt,
+                    messages=list(messages),
+                    temperature=0.0,
+                )
+                retry_blocks = list(getattr(retry_response, "content", None) or [])
+                candidate_json = _extract_json_payload(_extract_anthropic_text(retry_blocks))
+
+        raise ValueError(
+            f"Anthropic failed to produce valid {response_model.__name__} JSON after retry: "
+            f"{last_error}"
+        ) from last_error
+
+
+async def run_agent_with_tools[T: BaseModel](
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    response_model: type[T],
+    tools: ToolRegistry | None = None,
+    settings: Settings | None = None,
+    client: Any | None = None,
+    temperature: float = 0.1,
+) -> T:
+    """Run an async LLM agent across any supported provider with bounded tool-calling.
+
+    Automatically dispatches to Anthropic Messages API, Azure OpenAI, or any OpenAI-compatible
+    endpoint (OpenAI/Codex, Gemini, DeepSeek, OpenRouter, Ollama, enterprise gateways) based on
+    ``settings.resolve_llm_config()``.
+    """
+    cfg = settings or get_settings()
+    resolved = cfg.resolve_llm_config()
+    full_system_prompt = _build_system_prompt(system_prompt, response_model)
+
+    if resolved.protocol == "anthropic":
+        return await _run_anthropic_loop(
+            resolved=resolved,
+            full_system_prompt=full_system_prompt,
+            user_prompt=user_prompt,
+            response_model=response_model,
+            tools=tools,
+            max_iterations=cfg.MAX_TOOL_ITERATIONS,
+            temperature=temperature,
+            client=client,
+        )
+
+    return await _run_openai_loop(
+        resolved=resolved,
+        full_system_prompt=full_system_prompt,
+        user_prompt=user_prompt,
+        response_model=response_model,
+        tools=tools,
+        max_iterations=cfg.MAX_TOOL_ITERATIONS,
+        temperature=temperature,
+        client=client,
+    )

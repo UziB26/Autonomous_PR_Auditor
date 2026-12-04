@@ -305,3 +305,172 @@ async def test_llm_client_retries_once_on_invalid_json() -> None:
     )
     assert report.agent_name == "logic_agent"
     assert fake_client.chat.completions.create.await_count == 2
+
+
+def test_provider_auto_detection_from_keys_models_and_urls() -> None:
+    # Anthropic via key prefix
+    ant = Settings(_env_file=None, LLM_API_KEY="sk-ant-test-123").resolve_llm_config()
+    assert ant.provider == "anthropic"
+    assert ant.protocol == "anthropic"
+    assert ant.model.startswith("claude")
+
+    # Gemini via key prefix
+    gem = Settings(_env_file=None, LLM_API_KEY="AIzaSyTestKey").resolve_llm_config()
+    assert gem.provider == "gemini"
+    assert gem.protocol == "openai_compat"
+    assert gem.base_url == "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+    # OpenAI via key prefix
+    oai = Settings(_env_file=None, LLM_API_KEY="sk-proj-test-key").resolve_llm_config()
+    assert oai.provider == "openai"
+    assert oai.protocol == "openai_compat"
+    assert oai.base_url == "https://api.openai.com/v1"
+
+    # OpenRouter via model slug
+    or_cfg = Settings(
+        _env_file=None,
+        LLM_API_KEY="sk-or-v1-test",
+        LLM_MODEL="anthropic/claude-sonnet-4.5",
+    ).resolve_llm_config()
+    assert or_cfg.provider == "openrouter"
+    assert or_cfg.base_url == "https://openrouter.ai/api/v1"
+
+    # Azure via endpoint URL
+    az = Settings(
+        _env_file=None,
+        LLM_API_KEY="azure-secret",
+        LLM_BASE_URL="https://corp-ai.openai.azure.com",
+        LLM_MODEL="gpt-4o-deploy",
+    ).resolve_llm_config()
+    assert az.provider == "azure"
+    assert az.protocol == "azure"
+
+    # Vendor fallback env var (ANTHROPIC_API_KEY without LLM_API_KEY)
+    vendor = Settings(_env_file=None, ANTHROPIC_API_KEY="sk-ant-vendor").resolve_llm_config()
+    assert vendor.provider == "anthropic"
+    assert vendor.api_key == "sk-ant-vendor"
+
+    # Ollama needs no API key
+    ollama = Settings(_env_file=None, LLM_PROVIDER="ollama").resolve_llm_config()
+    assert ollama.provider == "ollama"
+    assert ollama.api_key == "ollama"
+    assert ollama.base_url == "http://localhost:11434/v1"
+
+
+async def test_openai_tool_loop_executes_tools_and_omits_temp_for_reasoning_models(
+    tmp_path: Path,
+) -> None:
+    from app.tools import ToolRegistry
+
+    (tmp_path / "demo.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    registry = ToolRegistry(repo_root=tmp_path)
+
+    tool_call_resp = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content="",
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="tc_1",
+                            function=SimpleNamespace(
+                                name="read_file_lines",
+                                arguments=json.dumps(
+                                    {"file_path": "demo.py", "start_line": 1, "end_line": 2}
+                                ),
+                            ),
+                        )
+                    ],
+                )
+            )
+        ]
+    )
+    final_json = AgentReport(
+        agent_name="security_agent",
+        findings=[],
+        test_gaps=[],
+    ).model_dump_json()
+    final_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=final_json, tool_calls=None))]
+    )
+
+    create_mock = AsyncMock(side_effect=[tool_call_resp, final_resp])
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock))
+    )
+    cfg = Settings(_env_file=None, LLM_API_KEY="sk-proj-x", LLM_MODEL="o4-mini")
+
+    report = await run_agent_with_tools(
+        system_prompt="Audit",
+        user_prompt="Inspect demo.py",
+        response_model=AgentReport,
+        tools=registry,
+        settings=cfg,
+        client=fake_client,
+    )
+    assert report.agent_name == "security_agent"
+    assert create_mock.await_count == 2
+
+    # Reasoning model o4-mini must NOT receive temperature parameter.
+    for call in create_mock.await_args_list:
+        assert "temperature" not in call.kwargs
+
+    # Second request messages must contain the tool result from reading demo.py.
+    second_messages = create_mock.await_args_list[1].kwargs["messages"]
+    tool_msgs = [m for m in second_messages if m.get("role") == "tool"]
+    assert len(tool_msgs) == 1
+    assert "1: def greet():" in tool_msgs[0]["content"]
+
+
+async def test_anthropic_native_tool_loop_and_validation_retry(tmp_path: Path) -> None:
+    from app.tools import ToolRegistry
+
+    (tmp_path / "mod.py").write_text("SECRET = 'abc'\n", encoding="utf-8")
+    registry = ToolRegistry(repo_root=tmp_path)
+
+    tool_turn = SimpleNamespace(
+        content=[
+            SimpleNamespace(type="text", text="Let me inspect mod.py."),
+            SimpleNamespace(
+                type="tool_use",
+                id="toolu_01",
+                name="read_file_lines",
+                input={"file_path": "mod.py", "start_line": 1, "end_line": 5},
+            ),
+        ]
+    )
+    bad_json_turn = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text='{"unexpected": 1}')]
+    )
+    valid_json = AgentReport(
+        agent_name="security_agent",
+        findings=[],
+        test_gaps=[],
+    ).model_dump_json()
+    good_json_turn = SimpleNamespace(
+        content=[
+            SimpleNamespace(type="text", text=f"Here is the report:\n```json\n{valid_json}\n```")
+        ]
+    )
+
+    create_mock = AsyncMock(side_effect=[tool_turn, bad_json_turn, good_json_turn])
+    fake_anthropic = SimpleNamespace(messages=SimpleNamespace(create=create_mock))
+    cfg = Settings(_env_file=None, LLM_API_KEY="sk-ant-test", LLM_MODEL="claude-sonnet-4-5")
+
+    report = await run_agent_with_tools(
+        system_prompt="Audit security.",
+        user_prompt="Check mod.py",
+        response_model=AgentReport,
+        tools=registry,
+        settings=cfg,
+        client=fake_anthropic,
+    )
+    assert report.agent_name == "security_agent"
+    assert create_mock.await_count == 3
+
+    # Verify Anthropic tool_result block was sent back after tool_use.
+    second_messages = create_mock.await_args_list[1].kwargs["messages"]
+    tool_result_blocks = second_messages[-1]["content"]
+    assert tool_result_blocks[0]["type"] == "tool_result"
+    assert tool_result_blocks[0]["tool_use_id"] == "toolu_01"
+    assert "1: SECRET = 'abc'" in tool_result_blocks[0]["content"]

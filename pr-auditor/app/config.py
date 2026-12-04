@@ -1,14 +1,63 @@
-"""Application configuration loaded via pydantic-settings."""
+"""Application configuration with enterprise multi-provider LLM auto-detection."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+LLMProviderName = Literal[
+    "auto",
+    "openai",
+    "anthropic",
+    "gemini",
+    "deepseek",
+    "openrouter",
+    "azure",
+    "ollama",
+]
+WireProtocol = Literal["openai_compat", "anthropic", "azure"]
+
+DEFAULT_BASE_URLS: dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "deepseek": "https://api.deepseek.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "ollama": "http://localhost:11434/v1",
+}
+
+DEFAULT_MODELS: dict[str, str] = {
+    "openai": "gpt-4.1",
+    "anthropic": "claude-sonnet-4-5",
+    "gemini": "gemini-2.5-pro",
+    "deepseek": "deepseek-chat",
+    "openrouter": "anthropic/claude-sonnet-4.5",
+    "ollama": "qwen2.5-coder:14b",
+}
+
+
+@dataclass(frozen=True)
+class ResolvedLLMConfig:
+    """Normalized provider, protocol, credentials, and model configuration."""
+
+    provider: str
+    protocol: WireProtocol
+    api_key: str
+    base_url: str | None
+    model: str
+    api_version: str
+    max_tokens: int
+
 
 class Settings(BaseSettings):
-    """Runtime settings for the Autonomous PR & Codebase Auditor."""
+    """Runtime settings for the Autonomous PR & Codebase Auditor.
+
+    Supports plug-and-play configuration across OpenAI/Codex, Anthropic Claude,
+    Google Gemini, DeepSeek, OpenRouter, Azure OpenAI, Ollama, and OpenAI-compatible
+    enterprise gateways (e.g. LiteLLM, vLLM, Portkey).
+    """
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -16,11 +65,27 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # Unified LLM configuration (works for any provider)
+    LLM_PROVIDER: LLMProviderName = "auto"
     LLM_API_KEY: str = ""
-    LLM_BASE_URL: str = "https://api.deepseek.com/v1"
-    LLM_MODEL: str = "deepseek-chat"
+    LLM_BASE_URL: str = ""
+    LLM_MODEL: str = ""
+    LLM_API_VERSION: str = "2024-10-21"
+    LLM_MAX_TOKENS: int = Field(default=4096, ge=256, le=65536)
+
+    # Optional standard vendor env var fallbacks (used only if LLM_API_KEY is unset)
+    OPENAI_API_KEY: str = ""
+    ANTHROPIC_API_KEY: str = ""
+    GEMINI_API_KEY: str = ""
+    DEEPSEEK_API_KEY: str = ""
+    OPENROUTER_API_KEY: str = ""
+    AZURE_OPENAI_API_KEY: str = ""
+
+    # GitHub REST API & Webhook settings
     GITHUB_TOKEN: str = ""
     GITHUB_WEBHOOK_SECRET: str = ""
+
+    # Repository & orchestration controls
     REPO_ROOT: Path = Path(".")
     MAX_TOOL_ITERATIONS: int = Field(default=4, ge=1, le=20)
     MIN_CONFIDENCE_THRESHOLD: float = Field(default=0.75, ge=0.0, le=1.0)
@@ -29,6 +94,113 @@ class Settings(BaseSettings):
     def resolved_repo_root(self) -> Path:
         """Return the canonical absolute path to the configured repository root."""
         return self.REPO_ROOT.expanduser().resolve()
+
+    def _detect_provider(self) -> str:
+        """Infer provider from explicit setting, base URL, model name, or API key prefix."""
+        if self.LLM_PROVIDER != "auto":
+            return self.LLM_PROVIDER
+
+        base_lower = self.LLM_BASE_URL.strip().lower()
+        if base_lower:
+            if "anthropic.com" in base_lower:
+                return "anthropic"
+            if "openai.azure.com" in base_lower or "cognitiveservices.azure.com" in base_lower:
+                return "azure"
+            if "generativelanguage.googleapis.com" in base_lower:
+                return "gemini"
+            if "openrouter.ai" in base_lower:
+                return "openrouter"
+            if "deepseek.com" in base_lower:
+                return "deepseek"
+            if "localhost:11434" in base_lower or "127.0.0.1:11434" in base_lower:
+                return "ollama"
+            return "openai"
+
+        model_lower = self.LLM_MODEL.strip().lower()
+        if model_lower:
+            if "/" in model_lower:
+                return "openrouter"
+            if model_lower.startswith("claude"):
+                return "anthropic"
+            if model_lower.startswith("gemini"):
+                return "gemini"
+            if model_lower.startswith("deepseek"):
+                return "deepseek"
+            if model_lower.startswith(("gpt-", "o1", "o3", "o4", "codex", "chatgpt-")):
+                return "openai"
+
+        key = self.LLM_API_KEY.strip()
+        if key:
+            if key.startswith("sk-ant-"):
+                return "anthropic"
+            if key.startswith("sk-or-"):
+                return "openrouter"
+            if key.startswith("AIza"):
+                return "gemini"
+            if key.startswith("sk-proj-"):
+                return "openai"
+
+        # Check vendor-specific API key env vars when LLM_API_KEY is unset.
+        vendor_keys = [
+            ("anthropic", self.ANTHROPIC_API_KEY),
+            ("openai", self.OPENAI_API_KEY),
+            ("gemini", self.GEMINI_API_KEY),
+            ("openrouter", self.OPENROUTER_API_KEY),
+            ("deepseek", self.DEEPSEEK_API_KEY),
+            ("azure", self.AZURE_OPENAI_API_KEY),
+        ]
+        for provider_name, vendor_key in vendor_keys:
+            if vendor_key.strip():
+                return provider_name
+
+        return "deepseek"
+
+    def _resolve_api_key(self, provider: str) -> str:
+        """Resolve the effective API key for the detected provider."""
+        if self.LLM_API_KEY.strip():
+            return self.LLM_API_KEY.strip()
+
+        provider_key_map = {
+            "anthropic": self.ANTHROPIC_API_KEY,
+            "openai": self.OPENAI_API_KEY,
+            "gemini": self.GEMINI_API_KEY,
+            "deepseek": self.DEEPSEEK_API_KEY,
+            "openrouter": self.OPENROUTER_API_KEY,
+            "azure": self.AZURE_OPENAI_API_KEY,
+        }
+        vendor_key = provider_key_map.get(provider, "").strip()
+        if vendor_key:
+            return vendor_key
+        if provider == "ollama":
+            return "ollama"
+        return ""
+
+    def resolve_llm_config(self) -> ResolvedLLMConfig:
+        """Resolve provider, wire protocol, API key, base URL, and model cleanly."""
+        provider = self._detect_provider()
+        api_key = self._resolve_api_key(provider)
+        explicit_url = self.LLM_BASE_URL.strip()
+        model = self.LLM_MODEL.strip() or DEFAULT_MODELS.get(provider, "deepseek-chat")
+
+        if provider == "anthropic":
+            protocol: WireProtocol = "anthropic"
+            base_url: str | None = explicit_url or None
+        elif provider == "azure":
+            protocol = "azure"
+            base_url = explicit_url or None
+        else:
+            protocol = "openai_compat"
+            base_url = explicit_url or DEFAULT_BASE_URLS.get(provider, DEFAULT_BASE_URLS["openai"])
+
+        return ResolvedLLMConfig(
+            provider=provider,
+            protocol=protocol,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            api_version=self.LLM_API_VERSION,
+            max_tokens=self.LLM_MAX_TOKENS,
+        )
 
 
 @lru_cache(maxsize=1)

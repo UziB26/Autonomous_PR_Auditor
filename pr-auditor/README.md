@@ -26,9 +26,23 @@ A production-grade, local-first multi-agent Pull Request and codebase auditing s
 ```bash
 cd pr-auditor
 cp .env.example .env
-# Edit .env with your LLM_API_KEY (DeepSeek, OpenRouter, OpenAI, etc.) and optional GitHub credentials
 uv sync
 ```
+
+### Plug-and-Play LLM Providers (`.env`)
+
+`LLM_PROVIDER=auto` (default) automatically detects the provider, wire protocol, and endpoint URL from your API key prefix, `LLM_MODEL`, `LLM_BASE_URL`, or standard vendor env vars (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `AZURE_OPENAI_API_KEY`):
+
+| Provider | Minimal `.env` | Wire Protocol |
+|---|---|---|
+| **OpenAI / Codex** | `LLM_API_KEY=sk-proj-...` + `LLM_MODEL=gpt-4.1` (or `o4-mini`) | OpenAI Chat Completions |
+| **Anthropic Claude** | `LLM_API_KEY=sk-ant-...` + `LLM_MODEL=claude-sonnet-4-5` | Native Anthropic Messages API |
+| **Google Gemini** | `LLM_API_KEY=AIza...` + `LLM_MODEL=gemini-2.5-pro` | Google OpenAI-Compatible API |
+| **DeepSeek** | `LLM_API_KEY=sk-...` + `LLM_MODEL=deepseek-chat` | DeepSeek OpenAI-Compatible API |
+| **OpenRouter** | `LLM_API_KEY=sk-or-...` + `LLM_MODEL=anthropic/claude-sonnet-4.5` | OpenRouter API |
+| **Azure OpenAI** | `LLM_PROVIDER=azure` + `LLM_API_KEY=...` + `LLM_BASE_URL=https://<res>.openai.azure.com` + `LLM_MODEL=<deployment>` | Azure OpenAI API |
+| **Enterprise Gateway (LiteLLM / vLLM)** | `LLM_PROVIDER=openai` + `LLM_API_KEY=...` + `LLM_BASE_URL=https://gateway/v1` + `LLM_MODEL=...` | OpenAI-Compatible API |
+| **Local Ollama** | `LLM_PROVIDER=ollama` + `LLM_MODEL=qwen2.5-coder:14b` | Local OpenAI-Compatible API |
 
 ## Usage
 

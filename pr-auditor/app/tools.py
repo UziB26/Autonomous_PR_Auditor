@@ -421,6 +421,17 @@ class ToolRegistry:
         """Export OpenAI-compatible tool definitions."""
         return list(OPENAI_TOOL_SCHEMAS)
 
+    def get_anthropic_schemas(self) -> list[dict[str, Any]]:
+        """Export Anthropic Messages API tool definitions from the canonical schemas."""
+        return [
+            {
+                "name": entry["function"]["name"],
+                "description": entry["function"]["description"],
+                "input_schema": entry["function"]["parameters"],
+            }
+            for entry in OPENAI_TOOL_SCHEMAS
+        ]
+
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """Invoke a registered tool directly by name, propagating validation errors."""
         func = self._tools.get(name)
