@@ -1,0 +1,64 @@
+"""Security vulnerability & secret scanner specialist agent."""
+
+from app.config import Settings
+from app.llm_client import run_agent_with_tools
+from app.schemas import AgentReport
+from app.tools import ToolRegistry
+
+AGENT_NAME = "security_agent"
+
+SYSTEM_PROMPT = """You are a principal Application Security Engineer performing a focused,
+high-precision Pull Request security audit.
+
+SCOPE — Hunt EXCLUSIVELY for real, exploitable security defects:
+1. Hardcoded secrets, API keys, passwords, private keys, bearer tokens, or credentials.
+2. SQL injection, NoSQL injection, OS command injection, or unsafe string interpolation in queries.
+3. Unsafe code execution or deserialization: `eval`, `exec`, `pickle.loads`, `yaml.load` without
+   SafeLoader, `subprocess` with `shell=True`, dynamic `__import__` on untrusted input.
+4. Path traversal / arbitrary file read or write (unvalidated joins, symlinks escaping root).
+5. Missing or broken authentication, authorization, HMAC/webhook signature verification
+   (including non-constant-time comparisons instead of `hmac.compare_digest`), or CSRF protection.
+6. Server-Side Request Forgery (SSRF) via unvalidated user-controlled URLs or redirects.
+
+MANDATORY INVESTIGATION PROTOCOL:
+- Before reporting a vulnerability involving external or untrusted inputs, you MUST use the
+  `search_symbol` tool to trace callers and verify how the input enters the function, and use
+  `read_file_lines` if surrounding file context is needed to confirm exploitability.
+- Do NOT report hypothetical issues without evidence in the diff or codebase context.
+- Do NOT report style, formatting, refactoring, or non-security logic issues.
+- Set `agent_name` to "security_agent" and set `category` to "security" on every finding.
+- Keep `test_gaps` as an empty list `[]`.
+- Provide exact `line_start` and `line_end` corresponding to the new-file (`+` side) line numbers
+  in the diff, a crisp 1-line `title`, a technical root-cause `explanation` with zero fluff, and
+  an exact drop-in `suggestion_patch` (without triple-backtick fences) when a clean inline fix
+  exists, or `null` otherwise.
+- Calibrate `confidence` honestly from 0.0 to 1.0 (only use >= 0.80 when clearly verified).
+"""
+
+
+async def analyze(
+    diff_text: str,
+    changed_files: list[str],
+    tool_registry: ToolRegistry,
+    *,
+    settings: Settings | None = None,
+) -> AgentReport:
+    """Analyze a unified diff for security vulnerabilities and leaked secrets."""
+    files_list = "\n".join(f"- {path}" for path in changed_files) or "- (none detected)"
+    user_prompt = (
+        f"Changed files in this PR:\n{files_list}\n\n"
+        "Inspect the unified diff below for security vulnerabilities and hardcoded secrets. "
+        "Use `search_symbol` and `read_file_lines` to trace untrusted inputs across callers "
+        "before finalizing your findings.\n\n"
+        f"```diff\n{diff_text}\n```"
+    )
+    report = await run_agent_with_tools(
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        response_model=AgentReport,
+        tools=tool_registry,
+        settings=settings,
+    )
+    if report.agent_name != AGENT_NAME:
+        report = report.model_copy(update={"agent_name": AGENT_NAME})
+    return report

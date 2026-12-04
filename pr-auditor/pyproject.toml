@@ -1,0 +1,37 @@
+[project]
+name = "pr-auditor"
+version = "0.1.0"
+description = "Production-grade, local-first Autonomous PR & Codebase Auditor"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.17.0",
+    "fastapi>=0.165.1",
+    "httpx>=0.29.0",
+    "openai>=3.63.0",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "rich>=15.0.0",
+    "typer>=0.29.3",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
