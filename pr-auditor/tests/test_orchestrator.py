@@ -153,10 +153,21 @@ async def test_orchestrator_deduplicates_filters_confidence_and_blocks_high_seve
         line_start=10,
         line_end=12,
         severity=Severity.MEDIUM,
-        category=AgentCategory.LOGIC,
+        category=AgentCategory.SECURITY,
         confidence=0.82,
         title="Static credential assignment",
-        explanation="Overlapping lower-severity note on the same lines.",
+        explanation="Overlapping lower-severity duplicate security note on the same lines.",
+        suggestion_patch=None,
+    )
+    distinct_logic_same_lines = AuditFinding(
+        file_path="app/payments.py",
+        line_start=10,
+        line_end=12,
+        severity=Severity.HIGH,
+        category=AgentCategory.LOGIC,
+        confidence=0.90,
+        title="Unclosed payment client session",
+        explanation="Distinct logic resource leak overlapping the same function lines.",
         suggestion_patch=None,
     )
     low_confidence_noise = AuditFinding(
@@ -176,19 +187,27 @@ async def test_orchestrator_deduplicates_filters_confidence_and_blocks_high_seve
         test_code="def test_charge_rejects_zero():\n    assert charge('u1', 0) is False\n",
     )
 
-    sec_report = AgentReport(agent_name="security_agent", findings=[sec_finding_critical])
+    sec_report = AgentReport(
+        agent_name="security_agent",
+        findings=[sec_finding_critical, overlapping_medium],
+    )
     logic_report = AgentReport(
         agent_name="logic_agent",
-        findings=[overlapping_medium, low_confidence_noise],
+        findings=[distinct_logic_same_lines, low_confidence_noise],
     )
     tests_report = AgentReport(agent_name="tests_agent", findings=[], test_gaps=[generated_test])
 
-    # Deliberately return an imperfectly filtered Synthesizer LLM output (with overlap,
-    # low-confidence finding, and wrong approve_recommended=True) to verify our
-    # Synthesizer + invariant enforcement guarantees strict correctness.
+    # Deliberately return an imperfectly filtered Synthesizer LLM output (with same-category
+    # overlap, distinct cross-category finding on overlapping lines, low-confidence finding,
+    # and wrong approve_recommended=True) to verify invariant enforcement.
     raw_llm_synthesized = SynthesizedReview(
         summary_markdown="## Audit Summary\nDetected a critical hardcoded secret.",
-        inline_findings=[overlapping_medium, sec_finding_critical, low_confidence_noise],
+        inline_findings=[
+            overlapping_medium,
+            sec_finding_critical,
+            distinct_logic_same_lines,
+            low_confidence_noise,
+        ],
         suggested_tests=[generated_test, generated_test],
         approve_recommended=True,
     )
@@ -204,9 +223,13 @@ async def test_orchestrator_deduplicates_filters_confidence_and_blocks_high_seve
     ):
         review = await audit_diff(SAMPLE_DIFF, repo_root=tmp_path, settings=cfg)
 
-    assert len(review.inline_findings) == 1
+    # Same-category security overlap collapsed to CRITICAL; distinct logic finding preserved!
+    assert len(review.inline_findings) == 2
     assert review.inline_findings[0].severity == Severity.CRITICAL
+    assert review.inline_findings[0].category == AgentCategory.SECURITY
     assert review.inline_findings[0].title == "Hardcoded live secret key"
+    assert review.inline_findings[1].category == AgentCategory.LOGIC
+    assert review.inline_findings[1].title == "Unclosed payment client session"
     assert len(review.suggested_tests) == 1
     assert review.approve_recommended is False
 
