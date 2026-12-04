@@ -1,0 +1,25 @@
+# Repository-level policy for Autonomous PR Auditor
+# Docs: pr-auditor/README.md
+
+# Extra glob patterns to exclude (in addition to built-in lockfile/binary/minified ignores)
+ignore_paths:
+  - "docs/assets/**"
+  - "*.snap"
+
+# Team-specific architecture, security, and reliability rules enforced by specialist agents
+custom_rules:
+  - "Never use blocking synchronous I/O (requests, time.sleep, subprocess.run) inside async def functions."
+  - "All filesystem paths derived from user or LLM input must be validated against REPO_ROOT."
+  - "Always use yaml.safe_load instead of yaml.load."
+
+# Severities that cause approve_recommended=false (default: [critical, high])
+block_on_severities:
+  - critical
+  - high
+
+# Optional override for MIN_CONFIDENCE_THRESHOLD (0.0 to 1.0)
+min_confidence_threshold: 0.75
+
+# Diff character budgets to protect LLM context windows and control spend
+max_diff_chars: 60000
+max_file_diff_chars: 15000

@@ -13,7 +13,7 @@ import httpx
 
 from app.config import Settings, get_settings
 from app.orchestrator import parse_diff
-from app.schemas import AuditFinding, Severity, SynthesizedReview, TestGapItem
+from app.schemas import AuditFinding, AuditMetrics, Severity, SynthesizedReview, TestGapItem
 
 logger = logging.getLogger(__name__)
 
@@ -135,13 +135,45 @@ def _format_suggested_tests_markdown(test_gaps: list[TestGapItem]) -> str:
     return "\n".join(blocks)
 
 
+def _format_telemetry_markdown(metrics: AuditMetrics) -> str:
+    """Render per-agent runtime and token telemetry inside a collapsible markdown footer."""
+    summary = (
+        f"Audit Telemetry ({metrics.total_duration_seconds:.2f}s · "
+        f"{metrics.total_tokens:,} tokens)"
+    )
+    lines = [
+        "<details>",
+        f"<summary>{summary}</summary>",
+        "",
+        "| Stage | Provider / Model | Duration | LLM Calls | Tool Calls | Input | Output | Total |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for item in metrics.agents:
+        model_label = f"{item.provider}/{item.model}" if item.provider else item.model
+        lines.append(
+            f"| `{item.stage}` | `{model_label}` | {item.duration_seconds:.2f}s | "
+            f"{item.llm_calls} | {item.tool_calls} | {item.input_tokens:,} | "
+            f"{item.output_tokens:,} | {item.total_tokens:,} |"
+        )
+    lines.extend(
+        [
+            "",
+            f"**Total:** {metrics.total_duration_seconds:.2f}s wall-clock · "
+            f"{metrics.total_input_tokens:,} input + {metrics.total_output_tokens:,} output = "
+            f"{metrics.total_tokens:,} tokens",
+            "</details>",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def format_review_body(
     review: SynthesizedReview,
     *,
     off_diff_findings: list[AuditFinding] | None = None,
     skipped_duplicates: int = 0,
 ) -> str:
-    """Format the top-level GitHub PR review body including verdict and suggested tests."""
+    """Format the top-level GitHub PR review body including verdict, tests, and telemetry."""
     verdict = (
         "**Verdict:** APPROVE RECOMMENDED"
         if review.approve_recommended
@@ -157,6 +189,8 @@ def format_review_body(
         sections.append(_format_off_diff_findings_markdown(off_diff_findings))
     if review.suggested_tests:
         sections.append(_format_suggested_tests_markdown(review.suggested_tests))
+    if review.metrics and review.metrics.agents:
+        sections.append(_format_telemetry_markdown(review.metrics))
     return "\n\n".join(sections)
 
 

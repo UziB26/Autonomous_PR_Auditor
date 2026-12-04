@@ -2,7 +2,7 @@
 
 from app.config import Settings
 from app.llm_client import run_agent_with_tools
-from app.schemas import AgentReport
+from app.schemas import AgentReport, AgentTelemetry
 from app.tools import ToolRegistry
 
 AGENT_NAME = "security_agent"
@@ -42,11 +42,19 @@ async def analyze(
     tool_registry: ToolRegistry,
     *,
     settings: Settings | None = None,
+    custom_rules: list[str] | None = None,
+    telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> AgentReport:
     """Analyze a unified diff for security vulnerabilities and leaked secrets."""
     files_list = "\n".join(f"- {path}" for path in changed_files) or "- (none detected)"
+    rules_block = ""
+    if custom_rules:
+        rendered_rules = "\n".join(f"- {rule}" for rule in custom_rules)
+        rules_block = f"\nRepository-specific policy rules to enforce:\n{rendered_rules}\n"
+
     user_prompt = (
-        f"Changed files in this PR:\n{files_list}\n\n"
+        f"Changed files in this PR:\n{files_list}\n"
+        f"{rules_block}\n"
         "Inspect the unified diff below for security vulnerabilities and hardcoded secrets. "
         "Use `search_symbol` and `read_file_lines` to trace untrusted inputs across callers "
         "before finalizing your findings.\n\n"
@@ -58,6 +66,8 @@ async def analyze(
         response_model=AgentReport,
         tools=tool_registry,
         settings=settings,
+        telemetry_stage=AGENT_NAME,
+        telemetry_sink=telemetry_sink,
     )
     if report.agent_name != AGENT_NAME:
         report = report.model_copy(update={"agent_name": AGENT_NAME})

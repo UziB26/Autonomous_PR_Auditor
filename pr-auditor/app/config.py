@@ -5,8 +5,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+import yaml
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.schemas import Severity
 
 LLMProviderName = Literal[
     "auto",
@@ -201,6 +204,69 @@ class Settings(BaseSettings):
             api_version=self.LLM_API_VERSION,
             max_tokens=self.LLM_MAX_TOKENS,
         )
+
+
+DEFAULT_IGNORE_GLOBS: tuple[str, ...] = (
+    "*.lock",
+    "uv.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "Pipfile.lock",
+    "Cargo.lock",
+    "go.sum",
+    "composer.lock",
+    "*.min.js",
+    "*.min.css",
+    "*.map",
+    "*.svg",
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.webp",
+    "*.ico",
+    "*.pdf",
+    "*.pb.go",
+    "*_pb2.py",
+    "dist/*",
+    "build/*",
+)
+
+
+class RepoAuditPolicy(BaseModel):
+    """Repository-level audit policy loaded from `.pr-auditor.yml` / `.pr-auditor.yaml`."""
+
+    ignore_paths: list[str] = Field(default_factory=list)
+    custom_rules: list[str] = Field(default_factory=list)
+    block_on_severities: list[Severity] = Field(
+        default_factory=lambda: [Severity.CRITICAL, Severity.HIGH]
+    )
+    min_confidence_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_diff_chars: int = Field(default=60_000, ge=2_000, le=500_000)
+    max_file_diff_chars: int = Field(default=15_000, ge=1_000, le=200_000)
+
+    @property
+    def all_ignore_globs(self) -> tuple[str, ...]:
+        """Combine built-in generated/lockfile ignore globs with repo-defined patterns."""
+        return (*DEFAULT_IGNORE_GLOBS, *self.ignore_paths)
+
+
+def load_repo_policy(repo_root: Path) -> RepoAuditPolicy:
+    """Load optional `.pr-auditor.yml` or `.pr-auditor.yaml` from repo_root safely."""
+    base = repo_root.expanduser().resolve()
+    for filename in (".pr-auditor.yml", ".pr-auditor.yaml"):
+        policy_path = (base / filename).resolve()
+        if not policy_path.is_relative_to(base) or not policy_path.is_file():
+            continue
+        raw = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+        if raw is None:
+            return RepoAuditPolicy()
+        if not isinstance(raw, dict):
+            raise ValueError(f"{filename} must define a YAML mapping at the top level.")
+        return RepoAuditPolicy.model_validate(raw)
+    return RepoAuditPolicy()
 
 
 @lru_cache(maxsize=1)

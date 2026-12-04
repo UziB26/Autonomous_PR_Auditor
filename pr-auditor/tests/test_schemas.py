@@ -11,6 +11,7 @@ from app.github_client import (
     build_review_comments,
     filter_already_posted_findings,
     format_inline_comment_body,
+    format_review_body,
     parse_existing_audit_comments,
     partition_findings_by_diff,
     post_pr_review,
@@ -18,7 +19,9 @@ from app.github_client import (
 from app.schemas import (
     AgentCategory,
     AgentReport,
+    AgentTelemetry,
     AuditFinding,
+    AuditMetrics,
     Severity,
     SynthesizedReview,
     TestGapItem,
@@ -273,3 +276,31 @@ async def test_post_pr_review_skips_already_posted_inline_comments() -> None:
     assert "Unclosed SQLite connection" in posted_reviews[0]["comments"][0]["body"]
     assert "<!-- pr-auditor:category=logic;fp=" in posted_reviews[0]["comments"][0]["body"]
     assert "Skipped 1 already-reported inline finding(s)" in posted_reviews[0]["body"]
+
+
+def test_format_review_body_includes_telemetry_table() -> None:
+    review = SynthesizedReview(
+        summary_markdown="Clean PR.",
+        inline_findings=[],
+        suggested_tests=[],
+        approve_recommended=True,
+        metrics=AuditMetrics(
+            total_duration_seconds=4.25,
+            agents=[
+                AgentTelemetry(
+                    stage="security_agent",
+                    provider="gemini",
+                    model="gemini-2.5-flash",
+                    duration_seconds=2.10,
+                    llm_calls=2,
+                    tool_calls=1,
+                    input_tokens=1200,
+                    output_tokens=250,
+                )
+            ],
+        ),
+    )
+    body = format_review_body(review)
+    assert "Audit Telemetry (4.25s · 1,450 tokens)" in body
+    assert "`security_agent`" in body
+    assert "`gemini/gemini-2.5-flash`" in body

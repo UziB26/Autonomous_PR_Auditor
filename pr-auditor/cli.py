@@ -149,6 +149,35 @@ def render_review(review: SynthesizedReview) -> None:
                 )
             )
 
+    if review.metrics and review.metrics.agents:
+        metrics = review.metrics
+        telemetry_table = Table(
+            title=(
+                f"Audit Telemetry — {metrics.total_duration_seconds:.2f}s wall-clock · "
+                f"{metrics.total_tokens:,} tokens"
+            ),
+            box=box.SIMPLE_HEAVY,
+        )
+        telemetry_table.add_column("Stage", style="cyan")
+        telemetry_table.add_column("Model", style="dim")
+        telemetry_table.add_column("Duration", justify="right")
+        telemetry_table.add_column("LLM", justify="right")
+        telemetry_table.add_column("Tools", justify="right")
+        telemetry_table.add_column("Tokens (In/Out)", justify="right")
+
+        for item in metrics.agents:
+            model_label = f"{item.provider}/{item.model}" if item.provider else item.model
+            telemetry_table.add_row(
+                item.stage,
+                model_label,
+                f"{item.duration_seconds:.2f}s",
+                str(item.llm_calls),
+                str(item.tool_calls),
+                f"{item.input_tokens:,} / {item.output_tokens:,}",
+            )
+        console.print()
+        console.print(telemetry_table)
+
 
 def _run_git_diff(repo_root: Path, base: str) -> str:
     """Run `git diff <base>` safely inside repo_root."""

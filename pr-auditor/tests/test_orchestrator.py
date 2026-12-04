@@ -10,13 +10,19 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from app.config import Settings
+from app.config import RepoAuditPolicy, Settings, load_repo_policy
 from app.llm_client import run_agent_with_tools
 from app.main import app, verify_github_signature
-from app.orchestrator import audit_diff, extract_changed_files
+from app.orchestrator import (
+    audit_diff,
+    extract_changed_files,
+    filter_and_budget_diff,
+    parse_diff,
+)
 from app.schemas import (
     AgentCategory,
     AgentReport,
+    AgentTelemetry,
     AuditFinding,
     Severity,
     SynthesizedReview,
@@ -502,3 +508,149 @@ async def test_anthropic_native_tool_loop_and_validation_retry(tmp_path: Path) -
     assert tool_result_blocks[0]["type"] == "tool_result"
     assert tool_result_blocks[0]["tool_use_id"] == "toolu_01"
     assert "1: SECRET = 'abc'" in tool_result_blocks[0]["content"]
+
+
+def test_load_repo_policy_reads_yaml_and_validates(tmp_path: Path) -> None:
+    # Default policy when no file exists.
+    default_policy = load_repo_policy(tmp_path)
+    assert default_policy.custom_rules == []
+    assert default_policy.block_on_severities == [Severity.CRITICAL, Severity.HIGH]
+
+    # Valid .pr-auditor.yml.
+    (tmp_path / ".pr-auditor.yml").write_text(
+        "ignore_paths:\n  - 'generated/**'\n"
+        "custom_rules:\n  - 'Use httpx instead of requests'\n"
+        "block_on_severities:\n  - critical\n"
+        "min_confidence_threshold: 0.8\n"
+        "max_diff_chars: 10000\n",
+        encoding="utf-8",
+    )
+    loaded = load_repo_policy(tmp_path)
+    assert loaded.ignore_paths == ["generated/**"]
+    assert loaded.custom_rules == ["Use httpx instead of requests"]
+    assert loaded.block_on_severities == [Severity.CRITICAL]
+    assert loaded.min_confidence_threshold == 0.8
+    assert loaded.max_diff_chars == 10_000
+
+    # Invalid top-level YAML list raises ValueError.
+    (tmp_path / ".pr-auditor.yml").write_text("- not-a-mapping\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="YAML mapping"):
+        load_repo_policy(tmp_path)
+
+
+def test_filter_and_budget_diff_skips_lockfiles_and_truncates_large_files() -> None:
+    big_added = "\n".join(f"+line_{i} = {i}" for i in range(400))
+    diff_text = (
+        "diff --git a/uv.lock b/uv.lock\n"
+        "--- a/uv.lock\n+++ b/uv.lock\n@@ -1 +1,2 @@\n+version = 2\n"
+        "diff --git a/generated/client.py b/generated/client.py\n"
+        "--- a/generated/client.py\n+++ b/generated/client.py\n@@ -1 +1,2 @@\n+auto = 1\n"
+        "diff --git a/app/large.py b/app/large.py\n"
+        f"--- a/app/large.py\n+++ b/app/large.py\n@@ -1 +1,400 @@\n{big_added}\n"
+    )
+    policy = RepoAuditPolicy(
+        ignore_paths=["generated/**"],
+        max_file_diff_chars=1_200,
+        max_diff_chars=5_000,
+    )
+    filtered = filter_and_budget_diff(parse_diff(diff_text), policy)
+    assert filtered.skipped_files == ["uv.lock", "generated/client.py"]
+    assert filtered.changed_files == ["app/large.py"]
+    assert filtered.truncated_files == ["app/large.py"]
+    assert "file diff truncated at 1200 chars" in filtered.diff_text
+
+
+async def test_audit_diff_skips_llm_when_only_lockfiles_changed(tmp_path: Path) -> None:
+    lock_only_diff = (
+        "diff --git a/package-lock.json b/package-lock.json\n"
+        "--- a/package-lock.json\n"
+        "+++ b/package-lock.json\n"
+        "@@ -1 +1,2 @@\n"
+        '+  "lockfileVersion": 3\n'
+    )
+    cfg = Settings(_env_file=None, LLM_API_KEY="test-key", REPO_ROOT=tmp_path)
+    with patch("app.orchestrator.security.analyze", new_callable=AsyncMock) as mock_sec:
+        review = await audit_diff(lock_only_diff, repo_root=tmp_path, settings=cfg)
+
+    mock_sec.assert_not_awaited()
+    assert review.approve_recommended is True
+    assert review.metrics is not None
+    assert review.metrics.skipped_files == ["package-lock.json"]
+
+
+async def test_audit_diff_respects_policy_block_severities_and_captures_telemetry(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(_env_file=None, LLM_API_KEY="sk-proj-test", REPO_ROOT=tmp_path)
+    policy = RepoAuditPolicy(block_on_severities=[Severity.CRITICAL])
+
+    high_finding = AuditFinding(
+        file_path="app/payments.py",
+        line_start=11,
+        line_end=11,
+        severity=Severity.HIGH,
+        category=AgentCategory.LOGIC,
+        confidence=0.90,
+        title="High severity non-blocking under critical-only policy",
+        explanation="Policy only blocks merge on critical severity.",
+    )
+    synth_payload = SynthesizedReview(
+        summary_markdown="High finding detected, but policy only blocks on critical.",
+        inline_findings=[high_finding],
+        suggested_tests=[],
+        approve_recommended=False,
+    ).model_dump_json()
+
+    fake_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=synth_payload, tool_calls=None))],
+        usage=SimpleNamespace(prompt_tokens=320, completion_tokens=80),
+    )
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=fake_resp)))
+    )
+
+    telemetry_sink: list[AgentTelemetry] = []
+    report = await run_agent_with_tools(
+        system_prompt="Synthesize",
+        user_prompt="Run",
+        response_model=SynthesizedReview,
+        tools=None,
+        settings=cfg,
+        client=fake_client,
+        telemetry_stage="synthesizer",
+        telemetry_sink=telemetry_sink,
+    )
+    assert len(telemetry_sink) == 1
+    assert telemetry_sink[0].stage == "synthesizer"
+    assert telemetry_sink[0].input_tokens == 320
+    assert telemetry_sink[0].output_tokens == 80
+    assert telemetry_sink[0].total_tokens == 400
+    assert telemetry_sink[0].llm_calls == 1
+
+    # Verify policy block_on_severities=[CRITICAL] overrides approve_recommended to True for HIGH.
+    with (
+        patch(
+            "app.orchestrator.security.analyze",
+            new=AsyncMock(return_value=AgentReport(agent_name="security_agent", findings=[])),
+        ),
+        patch(
+            "app.orchestrator.logic.analyze",
+            new=AsyncMock(
+                return_value=AgentReport(agent_name="logic_agent", findings=[high_finding])
+            ),
+        ),
+        patch(
+            "app.orchestrator.tests.analyze",
+            new=AsyncMock(return_value=AgentReport(agent_name="tests_agent", findings=[])),
+        ),
+        patch("app.orchestrator.run_agent_with_tools", new=AsyncMock(return_value=report)),
+    ):
+        final_review = await audit_diff(
+            SAMPLE_DIFF,
+            repo_root=tmp_path,
+            settings=cfg,
+            policy=policy,
+        )
+
+    assert final_review.approve_recommended is True
+    assert final_review.metrics is not None

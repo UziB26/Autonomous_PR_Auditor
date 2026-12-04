@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -22,6 +23,7 @@ from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError
 from pydantic import BaseModel, ValidationError
 
 from app.config import ResolvedLLMConfig, Settings, get_settings
+from app.schemas import AgentTelemetry
 from app.tools import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -249,6 +251,20 @@ def _serialize_openai_assistant_message(message: Any, tool_calls: list[Any]) -> 
     return payload
 
 
+def _extract_usage_tokens(response: Any) -> tuple[int, int]:
+    """Safely extract (input_tokens, output_tokens) from OpenAI or Anthropic SDK responses."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return 0, 0
+    prompt_tokens = getattr(usage, "prompt_tokens", None)
+    completion_tokens = getattr(usage, "completion_tokens", None)
+    if prompt_tokens is not None or completion_tokens is not None:
+        return int(prompt_tokens or 0), int(completion_tokens or 0)
+    input_tokens = getattr(usage, "input_tokens", 0) or 0
+    output_tokens = getattr(usage, "output_tokens", 0) or 0
+    return int(input_tokens), int(output_tokens)
+
+
 async def _run_openai_loop[T: BaseModel](
     *,
     resolved: ResolvedLLMConfig,
@@ -259,8 +275,16 @@ async def _run_openai_loop[T: BaseModel](
     max_iterations: int,
     temperature: float,
     client: AsyncOpenAI | None,
+    telemetry_stage: str | None = None,
+    telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> T:
     """Execute bounded tool loop + 1-retry validation over OpenAI-compatible or Azure APIs."""
+    started = time.perf_counter()
+    llm_calls = 0
+    tool_calls_count = 0
+    total_in_tokens = 0
+    total_out_tokens = 0
+
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": full_system_prompt},
         {"role": "user", "content": user_prompt},
@@ -268,91 +292,117 @@ async def _run_openai_loop[T: BaseModel](
     openai_tools = tools.get_openai_schemas() if tools is not None else None
     use_temp = _supports_temperature(resolved.model)
 
-    async with _resolve_openai_client(resolved, client=client) as openai_client:
-        final_content: str | None = None
+    try:
+        async with _resolve_openai_client(resolved, client=client) as openai_client:
+            final_content: str | None = None
 
-        for iteration in range(max_iterations + 1):
-            allow_tools = openai_tools is not None and iteration < max_iterations
-            request_kwargs: dict[str, Any] = {
-                "model": resolved.model,
-                "messages": list(messages),
-            }
-            if use_temp:
-                request_kwargs["temperature"] = temperature
-            if allow_tools:
-                request_kwargs["tools"] = openai_tools
-                request_kwargs["tool_choice"] = "auto"
-            else:
-                request_kwargs["response_format"] = {"type": "json_object"}
+            for iteration in range(max_iterations + 1):
+                allow_tools = openai_tools is not None and iteration < max_iterations
+                request_kwargs: dict[str, Any] = {
+                    "model": resolved.model,
+                    "messages": list(messages),
+                }
+                if use_temp:
+                    request_kwargs["temperature"] = temperature
+                if allow_tools:
+                    request_kwargs["tools"] = openai_tools
+                    request_kwargs["tool_choice"] = "auto"
+                else:
+                    request_kwargs["response_format"] = {"type": "json_object"}
 
-            response = await _create_openai_completion(openai_client, request_kwargs)
-            message = response.choices[0].message
-            tool_calls = getattr(message, "tool_calls", None) or []
+                response = await _create_openai_completion(openai_client, request_kwargs)
+                llm_calls += 1
+                in_tok, out_tok = _extract_usage_tokens(response)
+                total_in_tokens += in_tok
+                total_out_tokens += out_tok
 
-            if allow_tools and tool_calls and tools is not None:
-                messages.append(_serialize_openai_assistant_message(message, tool_calls))
-                messages.extend(await _execute_openai_tool_calls(tool_calls, tools))
+                message = response.choices[0].message
+                tool_calls = getattr(message, "tool_calls", None) or []
 
-                if iteration == max_iterations - 1:
+                if allow_tools and tool_calls and tools is not None:
+                    tool_calls_count += len(tool_calls)
+                    messages.append(_serialize_openai_assistant_message(message, tool_calls))
+                    messages.extend(await _execute_openai_tool_calls(tool_calls, tools))
+
+                    if iteration == max_iterations - 1:
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "You have reached the maximum number of tool calls. "
+                                    "Now return ONLY the final JSON object matching the schema."
+                                ),
+                            }
+                        )
+                    continue
+
+                final_content = message.content or ""
+                messages.append({"role": "assistant", "content": final_content})
+                break
+
+            if final_content is None:
+                raise RuntimeError("LLM agent loop exited without producing a final response.")
+
+            last_error: ValidationError | None = None
+            candidate_json = _extract_json_payload(final_content)
+
+            for attempt in range(2):
+                try:
+                    return response_model.model_validate_json(candidate_json)
+                except ValidationError as exc:
+                    last_error = exc
+                    if attempt == 1:
+                        break
+
+                    logger.warning(
+                        "Structured output validation failed for %s (retrying once): %s",
+                        response_model.__name__,
+                        exc,
+                    )
                     messages.append(
                         {
                             "role": "user",
                             "content": (
-                                "You have reached the maximum number of tool calls. "
-                                "Now return ONLY the final JSON object matching the schema."
+                                "Your previous JSON output failed strict Pydantic schema "
+                                f"validation:\n{exc}\n\n"
+                                "Fix all schema errors and respond ONLY with a valid JSON object "
+                                "matching the schema."
                             ),
                         }
                     )
-                continue
-
-            final_content = message.content or ""
-            messages.append({"role": "assistant", "content": final_content})
-            break
-
-        if final_content is None:
-            raise RuntimeError("LLM agent loop exited without producing a final response.")
-
-        last_error: ValidationError | None = None
-        candidate_json = _extract_json_payload(final_content)
-
-        for attempt in range(2):
-            try:
-                return response_model.model_validate_json(candidate_json)
-            except ValidationError as exc:
-                last_error = exc
-                if attempt == 1:
-                    break
-
-                logger.warning(
-                    "Structured output validation failed for %s (retrying once): %s",
-                    response_model.__name__,
-                    exc,
-                )
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Your previous JSON output failed strict Pydantic schema validation:\n"
-                            f"{exc}\n\n"
-                            "Fix all schema errors and respond ONLY with a valid JSON object "
-                            "matching the schema."
-                        ),
+                    retry_kwargs: dict[str, Any] = {
+                        "model": resolved.model,
+                        "messages": list(messages),
+                        "response_format": {"type": "json_object"},
                     }
-                )
-                retry_kwargs: dict[str, Any] = {
-                    "model": resolved.model,
-                    "messages": list(messages),
-                    "response_format": {"type": "json_object"},
-                }
-                if use_temp:
-                    retry_kwargs["temperature"] = 0.0
-                retry_response = await _create_openai_completion(openai_client, retry_kwargs)
-                retry_content = retry_response.choices[0].message.content or ""
-                candidate_json = _extract_json_payload(retry_content)
+                    if use_temp:
+                        retry_kwargs["temperature"] = 0.0
+                    retry_response = await _create_openai_completion(openai_client, retry_kwargs)
+                    llm_calls += 1
+                    in_tok, out_tok = _extract_usage_tokens(retry_response)
+                    total_in_tokens += in_tok
+                    total_out_tokens += out_tok
+                    retry_content = retry_response.choices[0].message.content or ""
+                    candidate_json = _extract_json_payload(retry_content)
 
-        raise ValueError(
-            f"LLM failed to produce valid {response_model.__name__} JSON after retry: {last_error}"
-        ) from last_error
+            raise ValueError(
+                f"LLM failed to produce valid {response_model.__name__} JSON after retry: "
+                f"{last_error}"
+            ) from last_error
+    finally:
+        if telemetry_sink is not None:
+            telemetry_sink.append(
+                AgentTelemetry(
+                    stage=telemetry_stage or response_model.__name__,
+                    provider=resolved.provider,
+                    model=resolved.model,
+                    duration_seconds=round(time.perf_counter() - started, 2),
+                    llm_calls=llm_calls,
+                    tool_calls=tool_calls_count,
+                    input_tokens=total_in_tokens,
+                    output_tokens=total_out_tokens,
+                )
+            )
 
 
 def _serialize_anthropic_blocks(blocks: list[Any]) -> list[dict[str, Any]]:
@@ -391,99 +441,137 @@ async def _run_anthropic_loop[T: BaseModel](
     max_iterations: int,
     temperature: float,
     client: AsyncAnthropic | None,
+    telemetry_stage: str | None = None,
+    telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> T:
     """Execute bounded tool loop + 1-retry validation over Anthropic's native Messages API."""
+    started = time.perf_counter()
+    llm_calls = 0
+    tool_calls_count = 0
+    total_in_tokens = 0
+    total_out_tokens = 0
+
     messages: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
     anthropic_tools = tools.get_anthropic_schemas() if tools is not None else None
 
-    async with _resolve_anthropic_client(resolved, client=client) as anthropic_client:
-        final_content: str | None = None
+    try:
+        async with _resolve_anthropic_client(resolved, client=client) as anthropic_client:
+            final_content: str | None = None
 
-        for iteration in range(max_iterations + 1):
-            allow_tools = anthropic_tools is not None and iteration < max_iterations
-            request_kwargs: dict[str, Any] = {
-                "model": resolved.model,
-                "max_tokens": resolved.max_tokens,
-                "system": full_system_prompt,
-                "messages": list(messages),
-                "temperature": temperature,
-            }
-            if allow_tools:
-                request_kwargs["tools"] = anthropic_tools
+            for iteration in range(max_iterations + 1):
+                allow_tools = anthropic_tools is not None and iteration < max_iterations
+                request_kwargs: dict[str, Any] = {
+                    "model": resolved.model,
+                    "max_tokens": resolved.max_tokens,
+                    "system": full_system_prompt,
+                    "messages": list(messages),
+                    "temperature": temperature,
+                }
+                if allow_tools:
+                    request_kwargs["tools"] = anthropic_tools
 
-            response = await anthropic_client.messages.create(**request_kwargs)
-            content_blocks = list(getattr(response, "content", None) or [])
-            tool_use_blocks = [b for b in content_blocks if getattr(b, "type", None) == "tool_use"]
+                response = await anthropic_client.messages.create(**request_kwargs)
+                llm_calls += 1
+                in_tok, out_tok = _extract_usage_tokens(response)
+                total_in_tokens += in_tok
+                total_out_tokens += out_tok
 
-            if allow_tools and tool_use_blocks and tools is not None:
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": _serialize_anthropic_blocks(content_blocks),
-                    }
-                )
-                tool_results = await _execute_anthropic_tool_uses(tool_use_blocks, tools)
-                if iteration == max_iterations - 1:
-                    tool_results.append(
+                content_blocks = list(getattr(response, "content", None) or [])
+                tool_use_blocks = [
+                    b for b in content_blocks if getattr(b, "type", None) == "tool_use"
+                ]
+
+                if allow_tools and tool_use_blocks and tools is not None:
+                    tool_calls_count += len(tool_use_blocks)
+                    messages.append(
                         {
-                            "type": "text",
-                            "text": (
-                                "You have reached the maximum number of tool calls. "
-                                "Now return ONLY the final JSON object matching the schema."
+                            "role": "assistant",
+                            "content": _serialize_anthropic_blocks(content_blocks),
+                        }
+                    )
+                    tool_results = await _execute_anthropic_tool_uses(tool_use_blocks, tools)
+                    if iteration == max_iterations - 1:
+                        tool_results.append(
+                            {
+                                "type": "text",
+                                "text": (
+                                    "You have reached the maximum number of tool calls. "
+                                    "Now return ONLY the final JSON object matching the schema."
+                                ),
+                            }
+                        )
+                    messages.append({"role": "user", "content": tool_results})
+                    continue
+
+                final_content = _extract_anthropic_text(content_blocks)
+                messages.append({"role": "assistant", "content": final_content})
+                break
+
+            if final_content is None:
+                raise RuntimeError(
+                    "Anthropic agent loop exited without producing a final response."
+                )
+
+            last_error: ValidationError | None = None
+            candidate_json = _extract_json_payload(final_content)
+
+            for attempt in range(2):
+                try:
+                    return response_model.model_validate_json(candidate_json)
+                except ValidationError as exc:
+                    last_error = exc
+                    if attempt == 1:
+                        break
+
+                    logger.warning(
+                        "Structured output validation failed for %s on Anthropic "
+                        "(retrying once): %s",
+                        response_model.__name__,
+                        exc,
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous JSON output failed strict Pydantic schema "
+                                f"validation:\n{exc}\n\n"
+                                "Fix all schema errors and respond ONLY with a valid JSON object "
+                                "matching the schema."
                             ),
                         }
                     )
-                messages.append({"role": "user", "content": tool_results})
-                continue
+                    retry_response = await anthropic_client.messages.create(
+                        model=resolved.model,
+                        max_tokens=resolved.max_tokens,
+                        system=full_system_prompt,
+                        messages=list(messages),
+                        temperature=0.0,
+                    )
+                    llm_calls += 1
+                    in_tok, out_tok = _extract_usage_tokens(retry_response)
+                    total_in_tokens += in_tok
+                    total_out_tokens += out_tok
+                    retry_blocks = list(getattr(retry_response, "content", None) or [])
+                    candidate_json = _extract_json_payload(_extract_anthropic_text(retry_blocks))
 
-            final_content = _extract_anthropic_text(content_blocks)
-            messages.append({"role": "assistant", "content": final_content})
-            break
-
-        if final_content is None:
-            raise RuntimeError("Anthropic agent loop exited without producing a final response.")
-
-        last_error: ValidationError | None = None
-        candidate_json = _extract_json_payload(final_content)
-
-        for attempt in range(2):
-            try:
-                return response_model.model_validate_json(candidate_json)
-            except ValidationError as exc:
-                last_error = exc
-                if attempt == 1:
-                    break
-
-                logger.warning(
-                    "Structured output validation failed for %s on Anthropic (retrying once): %s",
-                    response_model.__name__,
-                    exc,
-                )
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Your previous JSON output failed strict Pydantic schema validation:\n"
-                            f"{exc}\n\n"
-                            "Fix all schema errors and respond ONLY with a valid JSON object "
-                            "matching the schema."
-                        ),
-                    }
-                )
-                retry_response = await anthropic_client.messages.create(
+            raise ValueError(
+                f"Anthropic failed to produce valid {response_model.__name__} JSON after retry: "
+                f"{last_error}"
+            ) from last_error
+    finally:
+        if telemetry_sink is not None:
+            telemetry_sink.append(
+                AgentTelemetry(
+                    stage=telemetry_stage or response_model.__name__,
+                    provider=resolved.provider,
                     model=resolved.model,
-                    max_tokens=resolved.max_tokens,
-                    system=full_system_prompt,
-                    messages=list(messages),
-                    temperature=0.0,
+                    duration_seconds=round(time.perf_counter() - started, 2),
+                    llm_calls=llm_calls,
+                    tool_calls=tool_calls_count,
+                    input_tokens=total_in_tokens,
+                    output_tokens=total_out_tokens,
                 )
-                retry_blocks = list(getattr(retry_response, "content", None) or [])
-                candidate_json = _extract_json_payload(_extract_anthropic_text(retry_blocks))
-
-        raise ValueError(
-            f"Anthropic failed to produce valid {response_model.__name__} JSON after retry: "
-            f"{last_error}"
-        ) from last_error
+            )
 
 
 async def run_agent_with_tools[T: BaseModel](
@@ -495,6 +583,8 @@ async def run_agent_with_tools[T: BaseModel](
     settings: Settings | None = None,
     client: Any | None = None,
     temperature: float = 0.1,
+    telemetry_stage: str | None = None,
+    telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> T:
     """Run an async LLM agent across any supported provider with bounded tool-calling.
 
@@ -516,6 +606,8 @@ async def run_agent_with_tools[T: BaseModel](
             max_iterations=cfg.MAX_TOOL_ITERATIONS,
             temperature=temperature,
             client=client,
+            telemetry_stage=telemetry_stage,
+            telemetry_sink=telemetry_sink,
         )
 
     return await _run_openai_loop(
@@ -527,4 +619,6 @@ async def run_agent_with_tools[T: BaseModel](
         max_iterations=cfg.MAX_TOOL_ITERATIONS,
         temperature=temperature,
         client=client,
+        telemetry_stage=telemetry_stage,
+        telemetry_sink=telemetry_sink,
     )
