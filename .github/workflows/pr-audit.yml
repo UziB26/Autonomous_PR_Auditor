@@ -1,0 +1,56 @@
+name: Autonomous PR Auditor
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-audit-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Multi-Agent PR Audit
+    runs-on: ubuntu-latest
+    # Skip fork PRs where repository secrets are unavailable.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync pr-auditor dependencies
+        working-directory: pr-auditor
+        run: uv sync --frozen --no-dev
+
+      - name: Run Autonomous PR Auditor
+        working-directory: pr-auditor
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'auto' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || '' }}
+          MAX_TOOL_ITERATIONS: ${{ vars.MAX_TOOL_ITERATIONS || '4' }}
+          MIN_CONFIDENCE_THRESHOLD: ${{ vars.MIN_CONFIDENCE_THRESHOLD || '0.75' }}
+        run: |
+          if [ -z "$LLM_API_KEY" ]; then
+            echo "::warning::LLM_API_KEY secret is not configured; skipping PR audit."
+            exit 0
+          fi
+          uv run python cli.py pr \
+            --owner "${{ github.repository_owner }}" \
+            --repo "${{ github.event.repository.name }}" \
+            --number "${{ github.event.pull_request.number }}" \
+            --repo-root "${{ github.workspace }}" \
+            --post

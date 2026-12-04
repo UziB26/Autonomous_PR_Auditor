@@ -109,8 +109,10 @@ def parse_diff(diff_text: str) -> ParsedDiff:
             if new_line_no is not None:
                 if raw_line.startswith("+") and not raw_line.startswith("+++"):
                     current_file.added_lines.append(new_line_no)
+                    current_file.diff_lines.append(new_line_no)
                     new_line_no += 1
                 elif raw_line.startswith(" "):
+                    current_file.diff_lines.append(new_line_no)
                     new_line_no += 1
 
     _flush_current()

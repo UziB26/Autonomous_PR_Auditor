@@ -210,15 +210,30 @@ def pr(
         bool,
         typer.Option("--post", help="Post the synthesized inline review back to GitHub."),
     ] = False,
+    repo_root: Annotated[
+        Path | None,
+        typer.Option("--repo-root", help="Override REPO_ROOT for local context tools."),
+    ] = None,
 ) -> None:
     """Fetch a GitHub PR diff, audit it locally, and optionally post the review to GitHub."""
     settings = get_settings()
+    effective_root = (
+        repo_root.expanduser().resolve() if repo_root is not None else settings.resolved_repo_root
+    )
 
     async def _run() -> tuple[SynthesizedReview, str]:
         diff_text, commit_sha = await fetch_pr_diff(owner, repo, number, settings=settings)
-        review = await audit_diff(diff_text, settings=settings)
+        review = await audit_diff(diff_text, repo_root=effective_root, settings=settings)
         if post:
-            await post_pr_review(owner, repo, number, commit_sha, review, settings=settings)
+            await post_pr_review(
+                owner,
+                repo,
+                number,
+                commit_sha,
+                review,
+                diff_text=diff_text,
+                settings=settings,
+            )
         return review, commit_sha
 
     with console.status(

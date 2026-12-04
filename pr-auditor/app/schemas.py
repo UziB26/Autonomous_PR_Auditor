@@ -29,6 +29,7 @@ class DiffFile(BaseModel):
     path: str
     old_path: str | None = None
     added_lines: list[int] = Field(default_factory=list)
+    diff_lines: list[int] = Field(default_factory=list)
     diff_hunk: str = ""
 
 

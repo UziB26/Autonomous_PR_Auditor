@@ -54,7 +54,15 @@ async def run_pr_audit_pipeline(
         logger.info("Starting audit pipeline for %s/%s#%d", owner, repo, pr_number)
         diff_text, commit_sha = await fetch_pr_diff(owner, repo, pr_number, settings=cfg)
         review = await audit_diff(diff_text, settings=cfg)
-        await post_pr_review(owner, repo, pr_number, commit_sha, review, settings=cfg)
+        await post_pr_review(
+            owner,
+            repo,
+            pr_number,
+            commit_sha,
+            review,
+            diff_text=diff_text,
+            settings=cfg,
+        )
         logger.info(
             "Posted audit review for %s/%s#%d (findings=%d, approve=%s)",
             owner,
