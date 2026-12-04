@@ -39,9 +39,12 @@ You receive raw JSON reports from three specialist agents:
 YOUR RESPONSIBILITIES:
 1. CONFIDENCE FILTERING: Drop any finding whose `confidence` is strictly less than the configured
    `MIN_CONFIDENCE_THRESHOLD`.
-2. DEDUPLICATION: Collapse overlapping findings that target the same `file_path` and overlapping
-   line ranges (`line_start..line_end`). Keep the higher-severity finding with the clearest,
-   most technically accurate explanation and best `suggestion_patch`.
+2. DEDUPLICATION: Collapse true duplicate findings that report the SAME root cause on the same
+   `file_path` and overlapping line ranges (`line_start..line_end`), keeping the higher-severity
+   finding with the clearest technical explanation and best `suggestion_patch`.
+   IMPORTANT: Do NOT collapse two genuinely DISTINCT defects just because they touch overlapping
+   lines in the same function (for example, keep BOTH a `security` SQL injection and a `logic`
+   unclosed database connection on the same query lines).
 3. APPROVAL DECISION: Set `approve_recommended` to `false` if ANY remaining finding has severity
    `"critical"` or `"high"`. Otherwise set `approve_recommended` to `true`.
 4. SUMMARY MARKDOWN: Write a concise, high-signal `summary_markdown` overview covering overall
@@ -125,8 +128,8 @@ def extract_changed_files(diff_text: str) -> list[str]:
 
 
 def _ranges_overlap(a: AuditFinding, b: AuditFinding) -> bool:
-    """Return True if two findings reference the same file and overlapping line ranges."""
-    if a.file_path != b.file_path:
+    """Return True if two findings share file, category, and overlapping line ranges."""
+    if a.file_path != b.file_path or a.category != b.category:
         return False
     return a.line_start <= b.line_end and b.line_start <= a.line_end
 
@@ -159,6 +162,7 @@ def deduplicate_findings(
     eligible.sort(
         key=lambda f: (
             f.file_path,
+            f.category.value,
             f.line_start,
             -_SEVERITY_RANK[f.severity],
             -f.confidence,

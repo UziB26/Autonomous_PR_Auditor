@@ -9,7 +9,9 @@ from pydantic import ValidationError
 from app.config import Settings
 from app.github_client import (
     build_review_comments,
+    filter_already_posted_findings,
     format_inline_comment_body,
+    parse_existing_audit_comments,
     partition_findings_by_diff,
     post_pr_review,
 )
@@ -186,3 +188,88 @@ async def test_post_pr_review_falls_back_to_comment_on_github_422() -> None:
 
     assert result["id"] == 123
     assert [p["event"] for p in sent_payloads] == ["APPROVE", "COMMENT"]
+
+
+async def test_post_pr_review_skips_already_posted_inline_comments() -> None:
+    sqli = AuditFinding(
+        file_path="app/db.py",
+        line_start=14,
+        line_end=15,
+        severity=Severity.CRITICAL,
+        category=AgentCategory.SECURITY,
+        confidence=0.99,
+        title="SQL Injection in lookup_user",
+        explanation="Interpolates username directly into SQL.",
+    )
+    unclosed_conn = AuditFinding(
+        file_path="app/db.py",
+        line_start=12,
+        line_end=15,
+        severity=Severity.HIGH,
+        category=AgentCategory.LOGIC,
+        confidence=0.92,
+        title="Unclosed SQLite connection",
+        explanation="Connection is never closed.",
+    )
+
+    # Simulate an earlier PR comment from pr-auditor (both marker and legacy formats) plus a human.
+    existing_api_comments = [
+        {
+            "path": "app/db.py",
+            "line": 15,
+            "start_line": 14,
+            "body": format_inline_comment_body(sqli),
+        },
+        {
+            "path": "app/db.py",
+            "line": 12,
+            "start_line": None,
+            "body": "Hey, looks nice to me!",
+        },
+    ]
+    parsed = parse_existing_audit_comments(existing_api_comments)
+    assert len(parsed) == 1
+    assert parsed[0].category == "security"
+
+    fresh, skipped = filter_already_posted_findings([sqli, unclosed_conn], parsed)
+    assert skipped == 1
+    assert [f.title for f in fresh] == ["Unclosed SQLite connection"]
+
+    posted_reviews: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/comments"):
+            return httpx.Response(200, json=existing_api_comments)
+        if request.method == "POST" and request.url.path.endswith("/reviews"):
+            payload = json.loads(request.content.decode("utf-8"))
+            posted_reviews.append(payload)
+            return httpx.Response(200, json={"id": 456})
+        return httpx.Response(404)
+
+    review = SynthesizedReview(
+        summary_markdown="Found SQLi and unclosed connection.",
+        inline_findings=[sqli, unclosed_conn],
+        suggested_tests=[],
+        approve_recommended=False,
+    )
+    cfg = Settings(_env_file=None, GITHUB_TOKEN="ghs_test_token")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://api.github.com",
+    ) as mock_client:
+        await post_pr_review(
+            "UziB26",
+            "Autonomous_PR_Auditor",
+            1,
+            "def5678",
+            review,
+            settings=cfg,
+            client=mock_client,
+        )
+
+    assert len(posted_reviews) == 1
+    # Only the brand-new logic finding is posted inline; the prior SQLi comment is skipped!
+    assert len(posted_reviews[0]["comments"]) == 1
+    assert "Unclosed SQLite connection" in posted_reviews[0]["comments"][0]["body"]
+    assert "<!-- pr-auditor:category=logic;fp=" in posted_reviews[0]["comments"][0]["body"]
+    assert "Skipped 1 already-reported inline finding(s)" in posted_reviews[0]["body"]
