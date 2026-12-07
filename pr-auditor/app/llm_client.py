@@ -64,23 +64,49 @@ _REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5")
 
 
 def _extract_json_payload(raw_content: str) -> str:
-    """Extract a raw JSON object string from optional markdown fences or surrounding prose."""
+    """Extract a valid JSON object string from optional markdown fences or surrounding prose."""
     stripped = raw_content.strip()
     if not stripped:
         return stripped
 
-    fence_match = _CODE_FENCE_RE.search(stripped)
-    if fence_match:
-        return fence_match.group(1).strip()
+    # 1. Try fenced code blocks first (preferring the last valid JSON object block).
+    fences = _CODE_FENCE_RE.findall(stripped)
+    for block in reversed(fences):
+        candidate = block.strip()
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return candidate
+        except json.JSONDecodeError:
+            continue
 
-    if stripped.startswith("{") and stripped.endswith("}"):
-        return stripped
+    # 2. Try raw string directly if it is already pure JSON.
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return stripped
+    except json.JSONDecodeError:
+        pass
 
-    # Defensive extraction for providers (e.g. Claude / local models) that prepend brief prose.
-    first_brace = stripped.find("{")
-    last_brace = stripped.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        return stripped[first_brace : last_brace + 1]
+    # 3. Scan for valid JSON objects with raw_decode so braces in prose (e.g. `{currency}`)
+    #    never corrupt extraction; prefer the last valid top-level JSON dict in the response.
+    decoder = json.JSONDecoder()
+    best_candidate: str | None = None
+    idx = 0
+    while True:
+        brace_pos = stripped.find("{", idx)
+        if brace_pos == -1:
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(stripped, brace_pos)
+            if isinstance(obj, dict):
+                best_candidate = stripped[brace_pos:end_pos]
+            idx = end_pos
+        except json.JSONDecodeError:
+            idx = brace_pos + 1
+
+    if best_candidate is not None:
+        return best_candidate
     return stripped
 
 

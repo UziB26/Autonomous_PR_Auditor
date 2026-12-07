@@ -813,3 +813,15 @@ async def test_spark_provider_sends_elenjical_trace_headers_and_reasoning_effort
         "X-Elenjical-Prompt": "pr-auditor:security_agent",
         "X-Elenjical-Trace": "trace-abc-999",
     }
+
+
+def test_extract_json_payload_ignores_braces_in_leading_prose() -> None:
+    from app.llm_client import _extract_json_payload
+
+    raw = (
+        "Checked f'{currency} {total:.2f}' formatting and confirmed no security issues.\n"
+        '{"agent_name": "security_agent", "findings": [], "test_gaps": []}'
+    )
+    extracted = _extract_json_payload(raw)
+    report = AgentReport.model_validate_json(extracted)
+    assert report.agent_name == "security_agent"

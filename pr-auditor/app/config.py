@@ -117,7 +117,14 @@ class Settings(BaseSettings):
 
         base_lower = self.LLM_BASE_URL.strip().lower()
         if base_lower:
-            if "spark.elenjical.ai" in base_lower:
+            if any(
+                host in base_lower
+                for host in (
+                    "spark.elenjical.ai",
+                    "spark.elenjical.com",
+                    "appproxyspark-elenjicalsolutions.msappproxy.net",
+                )
+            ):
                 return "spark"
             if "anthropic.com" in base_lower:
                 return "anthropic"
