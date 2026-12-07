@@ -40,7 +40,9 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'auto' }}
           LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
-          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || '' }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL || vars.LLM_BASE_URL || '' }}
+          LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT || '' }}
+          LLM_TIMEOUT_SECONDS: ${{ vars.LLM_TIMEOUT_SECONDS || '120' }}
           MAX_TOOL_ITERATIONS: ${{ vars.MAX_TOOL_ITERATIONS || '4' }}
           MIN_CONFIDENCE_THRESHOLD: ${{ vars.MIN_CONFIDENCE_THRESHOLD || '0.75' }}
         run: |
