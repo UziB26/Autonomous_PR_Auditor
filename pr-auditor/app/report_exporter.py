@@ -29,7 +29,7 @@ def paginate_findings(
     """Return a 1-based page slice of audit findings."""
     if page < 1 or page_size < 1:
         raise ValueError("page and page_size must be positive integers.")
-    start = page * page_size
+    start = (page - 1) * page_size
     end = start + page_size
     return items[start:end]
 
