@@ -28,10 +28,11 @@ MANDATORY INVESTIGATION PROTOCOL:
 - Do NOT report style, formatting, refactoring, or non-security logic issues.
 - Set `agent_name` to "security_agent" and set `category` to "security" on every finding.
 - Keep `test_gaps` as an empty list `[]`.
-- Provide exact `line_start` and `line_end` corresponding to the new-file (`+` side) line numbers
-  in the diff, a crisp 1-line `title`, a technical root-cause `explanation` with zero fluff, and
-  an exact drop-in `suggestion_patch` (without triple-backtick fences) when a clean inline fix
-  exists, or `null` otherwise.
+- Provide exact `line_start` and `line_end` anchored to a modified file and new-file (`+` side)
+  line present in the PR diff (citing external caller files/lines in `explanation`), a crisp 1-line
+  `title`, a technical root-cause `explanation` with zero fluff, and an exact drop-in
+  `suggestion_patch` (without triple-backtick fences) when a clean inline fix exists, or `null`
+  otherwise.
 - Calibrate `confidence` honestly from 0.0 to 1.0 (only use >= 0.80 when clearly verified).
 """
 

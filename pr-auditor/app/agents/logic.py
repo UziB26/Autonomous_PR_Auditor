@@ -27,9 +27,12 @@ STRICT PROHIBITIONS:
 - Verify surrounding context with `read_file_lines` and `search_symbol` before raising a finding.
 - Set `agent_name` to "logic_agent" and set `category` to "logic" on every finding.
 - Keep `test_gaps` as an empty list `[]`.
-- Provide accurate new-file (`+` side) `line_start`/`line_end`, a concise 1-line `title`, a
-  technical root-cause `explanation` with zero fluff, and an exact replacement `suggestion_patch`
-  (raw code lines without markdown fences) when an inline patch is safe, or `null` otherwise.
+- Provide accurate new-file (`+` side) `line_start`/`line_end` anchored to a modified file and
+  line present in the PR diff (for breaking signature changes, anchor the finding on the modified
+  function definition line in the diff and cite the broken caller file and line in `explanation`).
+- Write a concise 1-line `title`, a technical root-cause `explanation` with zero fluff, and an
+  exact replacement `suggestion_patch` (raw code lines without markdown fences) when an inline
+  patch on the diff lines is safe, or `null` otherwise.
 - Calibrate `confidence` honestly from 0.0 to 1.0.
 """
 

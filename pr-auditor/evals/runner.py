@@ -259,15 +259,14 @@ def render_eval_summary(summary: EvalSuiteSummary) -> None:
         box=box.ROUNDED,
         show_lines=True,
     )
-    table.add_column("Case", style="cyan")
-    table.add_column("Status", width=8)
-    table.add_column("Approve", width=11)
-    table.add_column("Recall", justify="right", width=8)
-    table.add_column("Extra/FP", justify="right", width=8)
-    table.add_column("Tests", justify="right", width=7)
-    table.add_column("Time", justify="right", width=7)
-    table.add_column("Tokens", justify="right", width=9)
-    table.add_column("Notes")
+    table.add_column("Case", style="cyan", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Approve", no_wrap=True)
+    table.add_column("Recall", justify="right", no_wrap=True)
+    table.add_column("Extra", justify="right", no_wrap=True)
+    table.add_column("Tests", justify="right", no_wrap=True)
+    table.add_column("Time", justify="right", no_wrap=True)
+    table.add_column("Tokens", justify="right", no_wrap=True)
 
     for res in summary.results:
         status = "[bold green]PASS[/bold green]" if res.passed else "[bold red]FAIL[/bold red]"
@@ -277,7 +276,7 @@ def render_eval_summary(summary: EvalSuiteSummary) -> None:
         tests_str = (
             f"{res.generated_tests_count}"
             if res.test_syntax_valid
-            else f"{res.generated_tests_count} [red](syn!)[/red]"
+            else f"{res.generated_tests_count}!"
         )
         table.add_row(
             res.case_id,
@@ -288,10 +287,12 @@ def render_eval_summary(summary: EvalSuiteSummary) -> None:
             tests_str,
             f"{res.duration_seconds:.1f}s",
             f"{res.total_tokens:,}",
-            "; ".join(res.notes) if res.notes else "[dim]—[/dim]",
         )
 
     console.print(table)
+    for res in summary.results:
+        if res.notes:
+            console.print(f"[yellow]• {res.case_id}:[/yellow] {'; '.join(res.notes)}")
     console.print(
         f"[bold]Totals:[/bold] {summary.total_duration_seconds:.1f}s · "
         f"{summary.total_tokens:,} tokens · "
