@@ -31,8 +31,11 @@ STRICT PROHIBITIONS:
   line present in the PR diff (for breaking signature changes, anchor the finding on the modified
   function definition line in the diff and cite the broken caller file and line in `explanation`).
 - Write a concise 1-line `title`, a technical root-cause `explanation` with zero fluff, and an
-  exact replacement `suggestion_patch` (raw code lines without markdown fences) when an inline
-  patch on the diff lines is safe, or `null` otherwise.
+  exact replacement `suggestion_patch` (raw code lines without markdown fences) ONLY when the
+  patch is 100% self-contained and compiles/lints cleanly using symbols already imported in the
+  file. If a fix requires adding a new top-level import (such as `import asyncio` or `import os`)
+  that is not already present in the file, set `suggestion_patch` to `null` and describe the full
+  fix in `explanation` instead.
 - Calibrate `confidence` honestly from 0.0 to 1.0.
 """
 

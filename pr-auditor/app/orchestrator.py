@@ -331,6 +331,7 @@ async def synthesize_reports(
     settings: Settings | None = None,
     min_confidence: float | None = None,
     blocking_severities: set[Severity] | None = None,
+    failed_agents: list[str] | None = None,
     telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> SynthesizedReview:
     """Synthesize specialist agent reports via LLM and enforce deterministic invariants."""
@@ -348,9 +349,18 @@ async def synthesize_reports(
         indent=2,
     )
     files_list = "\n".join(f"- {path}" for path in changed_files) or "- (none)"
+    partial_note = ""
+    if failed_agents:
+        failed_list = ", ".join(entry.split(":", 1)[0] for entry in failed_agents)
+        partial_note = (
+            f"\nPARTIAL AUDIT WARNING: The following specialist(s) failed to run: {failed_list}. "
+            "Do NOT claim the PR is clean or recommend approval; set `approve_recommended = false` "
+            "and clearly state that coverage is incomplete.\n"
+        )
     user_prompt = (
         f"MIN_CONFIDENCE_THRESHOLD: {threshold}\n"
-        f"BLOCKING_SEVERITIES: {blocking_names}\n\n"
+        f"BLOCKING_SEVERITIES: {blocking_names}\n"
+        f"{partial_note}\n"
         f"Changed files:\n{files_list}\n\n"
         f"Raw specialist agent reports:\n```json\n{serialized_reports}\n```\n\n"
         "Filter findings below MIN_CONFIDENCE_THRESHOLD, deduplicate true duplicate findings "
@@ -494,6 +504,7 @@ async def audit_diff(
         settings=cfg,
         min_confidence=effective_threshold,
         blocking_severities=blocking_set,
+        failed_agents=failed_agents,
         telemetry_sink=telemetry_sink,
     )
 

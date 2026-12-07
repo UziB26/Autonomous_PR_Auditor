@@ -30,9 +30,11 @@ MANDATORY INVESTIGATION PROTOCOL:
 - Keep `test_gaps` as an empty list `[]`.
 - Provide exact `line_start` and `line_end` anchored to a modified file and new-file (`+` side)
   line present in the PR diff (citing external caller files/lines in `explanation`), a crisp 1-line
-  `title`, a technical root-cause `explanation` with zero fluff, and an exact drop-in
-  `suggestion_patch` (without triple-backtick fences) when a clean inline fix exists, or `null`
-  otherwise.
+  `title`, and a technical root-cause `explanation` with zero fluff.
+- Emit a drop-in `suggestion_patch` (without triple-backtick fences) ONLY when the replacement
+  lines are 100% self-contained using imports/symbols already present in the file. If fixing the
+  vulnerability requires adding a new top-level import (e.g. `import os` or `import hmac`) not yet
+  imported in the file, set `suggestion_patch` to `null` and show the fix in `explanation`.
 - Calibrate `confidence` honestly from 0.0 to 1.0 (only use >= 0.80 when clearly verified).
 """
 
