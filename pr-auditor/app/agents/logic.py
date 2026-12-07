@@ -2,7 +2,7 @@
 
 from app.config import Settings
 from app.llm_client import run_agent_with_tools
-from app.schemas import AgentReport
+from app.schemas import AgentReport, AgentTelemetry
 from app.tools import ToolRegistry
 
 AGENT_NAME = "logic_agent"
@@ -27,9 +27,15 @@ STRICT PROHIBITIONS:
 - Verify surrounding context with `read_file_lines` and `search_symbol` before raising a finding.
 - Set `agent_name` to "logic_agent" and set `category` to "logic" on every finding.
 - Keep `test_gaps` as an empty list `[]`.
-- Provide accurate new-file (`+` side) `line_start`/`line_end`, a concise 1-line `title`, a
-  technical root-cause `explanation` with zero fluff, and an exact replacement `suggestion_patch`
-  (raw code lines without markdown fences) when an inline patch is safe, or `null` otherwise.
+- Provide accurate new-file (`+` side) `line_start`/`line_end` anchored to a modified file and
+  line present in the PR diff (for breaking signature changes, anchor the finding on the modified
+  function definition line in the diff and cite the broken caller file and line in `explanation`).
+- Write a concise 1-line `title`, a technical root-cause `explanation` with zero fluff, and an
+  exact replacement `suggestion_patch` (raw code lines without markdown fences) ONLY when the
+  patch is 100% self-contained and compiles/lints cleanly using symbols already imported in the
+  file. If a fix requires adding a new top-level import (such as `import asyncio` or `import os`)
+  that is not already present in the file, set `suggestion_patch` to `null` and describe the full
+  fix in `explanation` instead.
 - Calibrate `confidence` honestly from 0.0 to 1.0.
 """
 
@@ -40,11 +46,19 @@ async def analyze(
     tool_registry: ToolRegistry,
     *,
     settings: Settings | None = None,
+    custom_rules: list[str] | None = None,
+    telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> AgentReport:
     """Analyze a unified diff for logic bugs, edge cases, concurrency, and breaking changes."""
     files_list = "\n".join(f"- {path}" for path in changed_files) or "- (none detected)"
+    rules_block = ""
+    if custom_rules:
+        rendered_rules = "\n".join(f"- {rule}" for rule in custom_rules)
+        rules_block = f"\nRepository-specific policy rules to enforce:\n{rendered_rules}\n"
+
     user_prompt = (
-        f"Changed files in this PR:\n{files_list}\n\n"
+        f"Changed files in this PR:\n{files_list}\n"
+        f"{rules_block}\n"
         "Audit the unified diff below for algorithmic bugs, edge cases, blocking async I/O, "
         "unclosed resources, race conditions, and breaking signature changes. "
         "Use `search_symbol`, `read_file_lines`, and `git_blame_or_log` to verify callers and "
@@ -57,6 +71,8 @@ async def analyze(
         response_model=AgentReport,
         tools=tool_registry,
         settings=settings,
+        telemetry_stage=AGENT_NAME,
+        telemetry_sink=telemetry_sink,
     )
     if report.agent_name != AGENT_NAME:
         report = report.model_copy(update={"agent_name": AGENT_NAME})

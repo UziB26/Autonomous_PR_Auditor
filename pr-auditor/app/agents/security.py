@@ -2,7 +2,7 @@
 
 from app.config import Settings
 from app.llm_client import run_agent_with_tools
-from app.schemas import AgentReport
+from app.schemas import AgentReport, AgentTelemetry
 from app.tools import ToolRegistry
 
 AGENT_NAME = "security_agent"
@@ -28,10 +28,13 @@ MANDATORY INVESTIGATION PROTOCOL:
 - Do NOT report style, formatting, refactoring, or non-security logic issues.
 - Set `agent_name` to "security_agent" and set `category` to "security" on every finding.
 - Keep `test_gaps` as an empty list `[]`.
-- Provide exact `line_start` and `line_end` corresponding to the new-file (`+` side) line numbers
-  in the diff, a crisp 1-line `title`, a technical root-cause `explanation` with zero fluff, and
-  an exact drop-in `suggestion_patch` (without triple-backtick fences) when a clean inline fix
-  exists, or `null` otherwise.
+- Provide exact `line_start` and `line_end` anchored to a modified file and new-file (`+` side)
+  line present in the PR diff (citing external caller files/lines in `explanation`), a crisp 1-line
+  `title`, and a technical root-cause `explanation` with zero fluff.
+- Emit a drop-in `suggestion_patch` (without triple-backtick fences) ONLY when the replacement
+  lines are 100% self-contained using imports/symbols already present in the file. If fixing the
+  vulnerability requires adding a new top-level import (e.g. `import os` or `import hmac`) not yet
+  imported in the file, set `suggestion_patch` to `null` and show the fix in `explanation`.
 - Calibrate `confidence` honestly from 0.0 to 1.0 (only use >= 0.80 when clearly verified).
 """
 
@@ -42,11 +45,19 @@ async def analyze(
     tool_registry: ToolRegistry,
     *,
     settings: Settings | None = None,
+    custom_rules: list[str] | None = None,
+    telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> AgentReport:
     """Analyze a unified diff for security vulnerabilities and leaked secrets."""
     files_list = "\n".join(f"- {path}" for path in changed_files) or "- (none detected)"
+    rules_block = ""
+    if custom_rules:
+        rendered_rules = "\n".join(f"- {rule}" for rule in custom_rules)
+        rules_block = f"\nRepository-specific policy rules to enforce:\n{rendered_rules}\n"
+
     user_prompt = (
-        f"Changed files in this PR:\n{files_list}\n\n"
+        f"Changed files in this PR:\n{files_list}\n"
+        f"{rules_block}\n"
         "Inspect the unified diff below for security vulnerabilities and hardcoded secrets. "
         "Use `search_symbol` and `read_file_lines` to trace untrusted inputs across callers "
         "before finalizing your findings.\n\n"
@@ -58,6 +69,8 @@ async def analyze(
         response_model=AgentReport,
         tools=tool_registry,
         settings=settings,
+        telemetry_stage=AGENT_NAME,
+        telemetry_sink=telemetry_sink,
     )
     if report.agent_name != AGENT_NAME:
         report = report.model_copy(update={"agent_name": AGENT_NAME})

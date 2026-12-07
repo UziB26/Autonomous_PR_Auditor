@@ -44,6 +44,23 @@ uv sync
 | **Enterprise Gateway (LiteLLM / vLLM)** | `LLM_PROVIDER=openai` + `LLM_API_KEY=...` + `LLM_BASE_URL=https://gateway/v1` + `LLM_MODEL=...` | OpenAI-Compatible API |
 | **Local Ollama** | `LLM_PROVIDER=ollama` + `LLM_MODEL=qwen2.5-coder:14b` | Local OpenAI-Compatible API |
 
+### Repository Policy (`.pr-auditor.yml`)
+
+Place an optional `.pr-auditor.yml` in the root of any audited repository to configure team rules, ignored globs (in addition to built-in lockfile/minified/binary ignores), diff character budgets, and merge-blocking severities:
+
+```yaml
+ignore_paths:
+  - "generated/**"
+custom_rules:
+  - "Never use blocking synchronous I/O inside async def functions."
+block_on_severities:
+  - critical
+  - high
+min_confidence_threshold: 0.75
+max_diff_chars: 60000
+max_file_diff_chars: 15000
+```
+
 ## Usage
 
 ### Local Git Diff Audit

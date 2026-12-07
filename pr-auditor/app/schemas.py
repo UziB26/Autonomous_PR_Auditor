@@ -101,6 +101,49 @@ class AgentReport(BaseModel):
     test_gaps: list[TestGapItem] = Field(default_factory=list)
 
 
+class AgentTelemetry(BaseModel):
+    """Runtime latency, call count, and token usage for one agent or synthesizer stage."""
+
+    stage: str = Field(..., min_length=1)
+    provider: str = ""
+    model: str = ""
+    duration_seconds: float = Field(default=0.0, ge=0.0)
+    llm_calls: int = Field(default=0, ge=0)
+    tool_calls: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+
+    @property
+    def total_tokens(self) -> int:
+        """Return combined input and output token count."""
+        return self.input_tokens + self.output_tokens
+
+
+class AuditMetrics(BaseModel):
+    """Aggregate audit execution telemetry and diff-budget statistics."""
+
+    total_duration_seconds: float = Field(default=0.0, ge=0.0)
+    skipped_files: list[str] = Field(default_factory=list)
+    truncated_files: list[str] = Field(default_factory=list)
+    failed_agents: list[str] = Field(default_factory=list)
+    agents: list[AgentTelemetry] = Field(default_factory=list)
+
+    @property
+    def total_input_tokens(self) -> int:
+        """Total prompt/input tokens across all stages."""
+        return sum(item.input_tokens for item in self.agents)
+
+    @property
+    def total_output_tokens(self) -> int:
+        """Total completion/output tokens across all stages."""
+        return sum(item.output_tokens for item in self.agents)
+
+    @property
+    def total_tokens(self) -> int:
+        """Total tokens consumed across all stages."""
+        return self.total_input_tokens + self.total_output_tokens
+
+
 class SynthesizedReview(BaseModel):
     """Final deduplicated and threshold-filtered PR audit review."""
 
@@ -108,3 +151,4 @@ class SynthesizedReview(BaseModel):
     inline_findings: list[AuditFinding] = Field(default_factory=list)
     suggested_tests: list[TestGapItem] = Field(default_factory=list)
     approve_recommended: bool
+    metrics: AuditMetrics | None = None

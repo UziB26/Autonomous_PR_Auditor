@@ -1,16 +1,22 @@
 """Parallel multi-agent orchestrator and Synthesizer deduplication node."""
 
 import asyncio
+import fnmatch
 import json
+import logging
 import re
-from pathlib import Path
+import time
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 from app.agents import logic, security, tests
-from app.config import Settings, get_settings
+from app.config import RepoAuditPolicy, Settings, get_settings, load_repo_policy
 from app.llm_client import run_agent_with_tools
 from app.schemas import (
     AgentReport,
+    AgentTelemetry,
     AuditFinding,
+    AuditMetrics,
     DiffFile,
     ParsedDiff,
     Severity,
@@ -18,6 +24,8 @@ from app.schemas import (
     TestGapItem,
 )
 from app.tools import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
@@ -206,25 +214,113 @@ def deduplicate_test_gaps(test_gaps: list[TestGapItem]) -> list[TestGapItem]:
     return unique
 
 
+@dataclass(frozen=True)
+class FilteredDiffResult:
+    """Result of applying ignore globs and character budgets to a parsed diff."""
+
+    diff_text: str
+    changed_files: list[str]
+    skipped_files: list[str]
+    truncated_files: list[str]
+
+
+def _matches_ignore_globs(file_path: str, globs: tuple[str, ...]) -> bool:
+    """Return True if a relative POSIX file path matches any ignore glob pattern."""
+    posix = file_path.replace("\\", "/").lstrip("./")
+    basename = PurePosixPath(posix).name
+    for pattern in globs:
+        clean_pat = pattern.strip().lstrip("./")
+        if not clean_pat:
+            continue
+        if fnmatch.fnmatch(posix, clean_pat) or fnmatch.fnmatch(basename, clean_pat):
+            return True
+        if clean_pat.endswith("/**"):
+            prefix = clean_pat[:-3].rstrip("/")
+            if posix == prefix or posix.startswith(f"{prefix}/"):
+                return True
+    return False
+
+
+def filter_and_budget_diff(
+    parsed: ParsedDiff,
+    policy: RepoAuditPolicy,
+) -> FilteredDiffResult:
+    """Filter out lockfiles/generated/ignored files and enforce per-file and total size budgets."""
+    ignore_globs = policy.all_ignore_globs
+    kept_chunks: list[str] = []
+    kept_files: list[str] = []
+    skipped_files: list[str] = []
+    truncated_files: list[str] = []
+    remaining_budget = policy.max_diff_chars
+
+    for diff_file in parsed.files:
+        if _matches_ignore_globs(diff_file.path, ignore_globs):
+            skipped_files.append(diff_file.path)
+            continue
+
+        hunk = diff_file.diff_hunk
+        if "Binary files " in hunk and " differ" in hunk:
+            skipped_files.append(diff_file.path)
+            continue
+
+        if len(hunk) > policy.max_file_diff_chars:
+            hunk = (
+                f"{hunk[:policy.max_file_diff_chars]}\n"
+                f"... [file diff truncated at {policy.max_file_diff_chars} chars]"
+            )
+            truncated_files.append(diff_file.path)
+
+        if remaining_budget <= 0:
+            skipped_files.append(diff_file.path)
+            continue
+
+        if len(hunk) > remaining_budget:
+            if remaining_budget >= 500:
+                hunk = (
+                    f"{hunk[:remaining_budget]}\n"
+                    f"... [diff truncated to fit {policy.max_diff_chars} char budget]"
+                )
+                truncated_files.append(diff_file.path)
+            else:
+                skipped_files.append(diff_file.path)
+                continue
+
+        kept_chunks.append(hunk)
+        kept_files.append(diff_file.path)
+        remaining_budget -= len(hunk)
+
+    return FilteredDiffResult(
+        diff_text="\n".join(kept_chunks),
+        changed_files=kept_files,
+        skipped_files=skipped_files,
+        truncated_files=list(dict.fromkeys(truncated_files)),
+    )
+
+
 def enforce_review_invariants(
     review: SynthesizedReview,
     *,
     min_confidence: float,
+    blocking_severities: set[Severity] | None = None,
 ) -> SynthesizedReview:
     """Enforce deterministic confidence filtering, deduplication, and approval rules."""
+    effective_blocking = (
+        blocking_severities
+        if blocking_severities is not None
+        else {Severity.CRITICAL, Severity.HIGH}
+    )
     cleaned_findings = deduplicate_findings(
         review.inline_findings,
         min_confidence=min_confidence,
     )
     cleaned_tests = deduplicate_test_gaps(review.suggested_tests)
-    has_blocking = any(
-        f.severity in {Severity.CRITICAL, Severity.HIGH} for f in cleaned_findings
-    )
+    has_blocking = any(f.severity in effective_blocking for f in cleaned_findings)
     return SynthesizedReview(
         summary_markdown=review.summary_markdown,
         inline_findings=cleaned_findings,
         suggested_tests=cleaned_tests,
         approve_recommended=not has_blocking,
+        metrics=review.metrics,
     )
 
 
@@ -233,22 +329,45 @@ async def synthesize_reports(
     changed_files: list[str],
     *,
     settings: Settings | None = None,
+    min_confidence: float | None = None,
+    blocking_severities: set[Severity] | None = None,
+    failed_agents: list[str] | None = None,
+    telemetry_sink: list[AgentTelemetry] | None = None,
 ) -> SynthesizedReview:
     """Synthesize specialist agent reports via LLM and enforce deterministic invariants."""
     cfg = settings or get_settings()
+    threshold = min_confidence if min_confidence is not None else cfg.MIN_CONFIDENCE_THRESHOLD
+    effective_blocking = (
+        blocking_severities
+        if blocking_severities is not None
+        else {Severity.CRITICAL, Severity.HIGH}
+    )
+    blocking_names = ", ".join(sorted(s.value for s in effective_blocking)) or "(none)"
+
     serialized_reports = json.dumps(
         [report.model_dump(mode="json") for report in reports],
         indent=2,
     )
     files_list = "\n".join(f"- {path}" for path in changed_files) or "- (none)"
+    partial_note = ""
+    if failed_agents:
+        failed_list = ", ".join(entry.split(":", 1)[0] for entry in failed_agents)
+        partial_note = (
+            f"\nPARTIAL AUDIT WARNING: The following specialist(s) failed to run: {failed_list}. "
+            "Do NOT claim the PR is clean or recommend approval; set `approve_recommended = false` "
+            "and clearly state that coverage is incomplete.\n"
+        )
     user_prompt = (
-        f"MIN_CONFIDENCE_THRESHOLD: {cfg.MIN_CONFIDENCE_THRESHOLD}\n\n"
+        f"MIN_CONFIDENCE_THRESHOLD: {threshold}\n"
+        f"BLOCKING_SEVERITIES: {blocking_names}\n"
+        f"{partial_note}\n"
         f"Changed files:\n{files_list}\n\n"
         f"Raw specialist agent reports:\n```json\n{serialized_reports}\n```\n\n"
-        "Filter findings below MIN_CONFIDENCE_THRESHOLD, deduplicate overlapping findings "
+        "Filter findings below MIN_CONFIDENCE_THRESHOLD, deduplicate true duplicate findings "
         "on the same file and overlapping line ranges (keeping the higher-severity, clearer "
-        "explanation), set `approve_recommended = false` if any critical/high finding remains "
-        "(else `true`), and write a crisp `summary_markdown`."
+        "explanation while preserving distinct root causes), set `approve_recommended = false` "
+        "if any finding with a blocking severity remains (else `true`), and write a crisp "
+        "`summary_markdown`."
     )
 
     synthesized = await run_agent_with_tools(
@@ -257,10 +376,13 @@ async def synthesize_reports(
         response_model=SynthesizedReview,
         tools=None,
         settings=cfg,
+        telemetry_stage="synthesizer",
+        telemetry_sink=telemetry_sink,
     )
     return enforce_review_invariants(
         synthesized,
-        min_confidence=cfg.MIN_CONFIDENCE_THRESHOLD,
+        min_confidence=threshold,
+        blocking_severities=effective_blocking,
     )
 
 
@@ -269,8 +391,10 @@ async def audit_diff(
     *,
     repo_root: Path | None = None,
     settings: Settings | None = None,
+    policy: RepoAuditPolicy | None = None,
 ) -> SynthesizedReview:
     """Run the full parallel multi-agent PR audit pipeline on a unified diff."""
+    started = time.perf_counter()
     cfg = settings or get_settings()
     parsed = parse_diff(diff_text)
 
@@ -280,19 +404,148 @@ async def audit_diff(
             inline_findings=[],
             suggested_tests=[],
             approve_recommended=True,
+            metrics=AuditMetrics(total_duration_seconds=round(time.perf_counter() - started, 2)),
         )
 
     effective_root = repo_root if repo_root is not None else cfg.resolved_repo_root
-    tool_registry = ToolRegistry(repo_root=effective_root)
+    repo_policy = policy if policy is not None else load_repo_policy(effective_root)
+    filtered = filter_and_budget_diff(parsed, repo_policy)
 
-    security_report, logic_report, tests_report = await asyncio.gather(
-        security.analyze(diff_text, parsed.changed_files, tool_registry, settings=cfg),
-        logic.analyze(diff_text, parsed.changed_files, tool_registry, settings=cfg),
-        tests.analyze(diff_text, parsed.changed_files, tool_registry, settings=cfg),
+    if not filtered.changed_files:
+        skipped_list = ", ".join(f"`{p}`" for p in filtered.skipped_files[:10])
+        suffix = (
+            f" (+{len(filtered.skipped_files) - 10} more)"
+            if len(filtered.skipped_files) > 10
+            else ""
+        )
+        return SynthesizedReview(
+            summary_markdown=(
+                "No auditable source code changes detected. "
+                f"Skipped {len(filtered.skipped_files)} ignored/generated file(s): "
+                f"{skipped_list}{suffix}."
+            ),
+            inline_findings=[],
+            suggested_tests=[],
+            approve_recommended=True,
+            metrics=AuditMetrics(
+                total_duration_seconds=round(time.perf_counter() - started, 2),
+                skipped_files=filtered.skipped_files,
+                truncated_files=filtered.truncated_files,
+            ),
+        )
+
+    tool_registry = ToolRegistry(repo_root=effective_root)
+    telemetry_sink: list[AgentTelemetry] = []
+    effective_threshold = (
+        repo_policy.min_confidence_threshold
+        if repo_policy.min_confidence_threshold is not None
+        else cfg.MIN_CONFIDENCE_THRESHOLD
+    )
+    blocking_set = set(repo_policy.block_on_severities)
+
+    specialist_specs = [
+        (
+            "security_agent",
+            security.analyze(
+                filtered.diff_text,
+                filtered.changed_files,
+                tool_registry,
+                settings=cfg,
+                custom_rules=repo_policy.custom_rules,
+                telemetry_sink=telemetry_sink,
+            ),
+        ),
+        (
+            "logic_agent",
+            logic.analyze(
+                filtered.diff_text,
+                filtered.changed_files,
+                tool_registry,
+                settings=cfg,
+                custom_rules=repo_policy.custom_rules,
+                telemetry_sink=telemetry_sink,
+            ),
+        ),
+        (
+            "tests_agent",
+            tests.analyze(
+                filtered.diff_text,
+                filtered.changed_files,
+                tool_registry,
+                settings=cfg,
+                custom_rules=repo_policy.custom_rules,
+                telemetry_sink=telemetry_sink,
+            ),
+        ),
+    ]
+
+    raw_results = await asyncio.gather(
+        *(coro for _, coro in specialist_specs),
+        return_exceptions=True,
     )
 
-    return await synthesize_reports(
-        [security_report, logic_report, tests_report],
-        parsed.changed_files,
+    successful_reports: list[AgentReport] = []
+    failed_agents: list[str] = []
+    for (agent_name, _), result in zip(specialist_specs, raw_results, strict=True):
+        if isinstance(result, BaseException):
+            logger.error("Specialist agent %s failed: %s", agent_name, result)
+            failed_agents.append(f"{agent_name}: {type(result).__name__}: {result}")
+        else:
+            successful_reports.append(result)
+
+    if not successful_reports:
+        raise RuntimeError(
+            "All specialist audit agents failed: " + "; ".join(failed_agents)
+        )
+
+    review = await synthesize_reports(
+        successful_reports,
+        filtered.changed_files,
         settings=cfg,
+        min_confidence=effective_threshold,
+        blocking_severities=blocking_set,
+        failed_agents=failed_agents,
+        telemetry_sink=telemetry_sink,
+    )
+
+    budget_notes: list[str] = []
+    if failed_agents:
+        failed_names = ", ".join(f"`{entry.split(':', 1)[0]}`" for entry in failed_agents)
+        budget_notes.append(
+            f"> [!WARNING]\n> **Partial audit:** {failed_names} failed to complete. "
+            "Auto-approval has been disabled until a full audit succeeds."
+        )
+    if filtered.skipped_files:
+        preview = ", ".join(f"`{p}`" for p in filtered.skipped_files[:8])
+        extra = (
+            f" (+{len(filtered.skipped_files) - 8} more)"
+            if len(filtered.skipped_files) > 8
+            else ""
+        )
+        budget_notes.append(
+            f"*Skipped {len(filtered.skipped_files)} ignored/generated file(s): {preview}{extra}.*"
+        )
+    if filtered.truncated_files:
+        preview = ", ".join(f"`{p}`" for p in filtered.truncated_files[:8])
+        budget_notes.append(
+            f"*Truncated oversized diff(s) to fit budget: {preview}.*"
+        )
+
+    summary_markdown = review.summary_markdown
+    if budget_notes:
+        summary_markdown = f"{summary_markdown.strip()}\n\n" + "\n\n".join(budget_notes)
+
+    metrics = AuditMetrics(
+        total_duration_seconds=round(time.perf_counter() - started, 2),
+        skipped_files=filtered.skipped_files,
+        truncated_files=filtered.truncated_files,
+        failed_agents=failed_agents,
+        agents=telemetry_sink,
+    )
+    return review.model_copy(
+        update={
+            "summary_markdown": summary_markdown,
+            "approve_recommended": False if failed_agents else review.approve_recommended,
+            "metrics": metrics,
+        }
     )
