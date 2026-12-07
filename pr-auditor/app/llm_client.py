@@ -17,6 +17,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 
 from anthropic import (
@@ -156,6 +157,7 @@ async def _resolve_openai_client(
             azure_endpoint=resolved.base_url,
             api_version=resolved.api_version,
             timeout=resolved.timeout_seconds,
+            max_retries=0,
         ) as azure_client:
             yield azure_client
         return
@@ -164,6 +166,7 @@ async def _resolve_openai_client(
         api_key=resolved.api_key,
         base_url=resolved.base_url,
         timeout=resolved.timeout_seconds,
+        max_retries=0,
     ) as managed_client:
         yield managed_client
 
@@ -186,6 +189,7 @@ async def _resolve_anthropic_client(
     kwargs: dict[str, Any] = {
         "api_key": resolved.api_key,
         "timeout": resolved.timeout_seconds,
+        "max_retries": 0,
     }
     if resolved.base_url:
         kwargs["base_url"] = resolved.base_url
@@ -328,6 +332,80 @@ async def _call_with_retry[R](
     raise RuntimeError("Retry loop terminated unexpectedly.")
 
 
+async def _consume_openai_stream(stream: AsyncIterator[Any]) -> Any:
+    """Reassemble an OpenAI SSE chat completion stream into a completion-like object.
+
+    Keeping the HTTP connection active with SSE chunks prevents reverse proxies
+    (such as Entra Application Proxy) from dropping long-running GPU inference requests.
+    """
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls_by_index: dict[int, dict[str, Any]] = {}
+    usage: Any = None
+
+    async for chunk in stream:
+        chunk_usage = getattr(chunk, "usage", None)
+        if chunk_usage is not None:
+            usage = chunk_usage
+
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            continue
+        delta = getattr(choices[0], "delta", None)
+        if delta is None:
+            continue
+
+        delta_content = getattr(delta, "content", None)
+        if delta_content:
+            content_parts.append(delta_content)
+
+        delta_reasoning = getattr(delta, "reasoning_content", None)
+        if delta_reasoning:
+            reasoning_parts.append(delta_reasoning)
+
+        for tc_delta in getattr(delta, "tool_calls", None) or []:
+            idx = getattr(tc_delta, "index", 0)
+            if idx is None:
+                idx = 0
+            acc = tool_calls_by_index.setdefault(
+                idx,
+                {"id": "", "name": "", "arguments": []},
+            )
+            if getattr(tc_delta, "id", None):
+                acc["id"] = tc_delta.id
+            fn = getattr(tc_delta, "function", None)
+            if fn is not None:
+                if getattr(fn, "name", None):
+                    acc["name"] += fn.name
+                if getattr(fn, "arguments", None):
+                    acc["arguments"].append(fn.arguments)
+
+    assembled_calls = [
+        SimpleNamespace(
+            id=entry["id"] or f"call_{idx}",
+            type="function",
+            function=SimpleNamespace(
+                name=entry["name"],
+                arguments="".join(entry["arguments"]),
+            ),
+        )
+        for idx, entry in sorted(tool_calls_by_index.items())
+    ]
+
+    msg_kwargs: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content_parts),
+        "tool_calls": assembled_calls or None,
+    }
+    if reasoning_parts:
+        msg_kwargs["reasoning_content"] = "".join(reasoning_parts)
+
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(**msg_kwargs))],
+        usage=usage,
+    )
+
+
 async def _create_openai_completion(
     openai_client: AsyncOpenAI,
     request_kwargs: dict[str, Any],
@@ -335,10 +413,17 @@ async def _create_openai_completion(
     max_retries: int = 3,
     base_delay: float = 1.0,
 ) -> Any:
-    """Invoke OpenAI chat completions with transient retries and response_format fallback."""
+    """Invoke OpenAI chat completions with transient retries, SSE assembly, and fallbacks."""
+
+    async def _invoke(kwargs: dict[str, Any]) -> Any:
+        raw = await openai_client.chat.completions.create(**kwargs)
+        if hasattr(raw, "__aiter__"):
+            return await _consume_openai_stream(raw)
+        return raw
+
     try:
         return await _call_with_retry(
-            lambda: openai_client.chat.completions.create(**request_kwargs),
+            lambda: _invoke(request_kwargs),
             max_retries=max_retries,
             base_delay=base_delay,
         )
@@ -347,7 +432,7 @@ async def _create_openai_completion(
             logger.debug("Provider rejected response_format; retrying without response_format.")
             fallback_kwargs = {k: v for k, v in request_kwargs.items() if k != "response_format"}
             return await _call_with_retry(
-                lambda: openai_client.chat.completions.create(**fallback_kwargs),
+                lambda: _invoke(fallback_kwargs),
                 max_retries=max_retries,
                 base_delay=base_delay,
             )
@@ -388,6 +473,9 @@ def _serialize_openai_assistant_message(message: Any, tool_calls: list[Any]) -> 
     msg_extra = getattr(message, "extra_content", None)
     if msg_extra is not None:
         payload["extra_content"] = msg_extra
+    reasoning_content = getattr(message, "reasoning_content", None)
+    if reasoning_content:
+        payload["reasoning_content"] = reasoning_content
     return payload
 
 
@@ -474,6 +562,9 @@ async def _run_openai_loop[T: BaseModel](
                     request_kwargs["extra_body"] = {
                         "reasoning_effort": resolved.reasoning_effort,
                     }
+                if resolved.use_stream:
+                    request_kwargs["stream"] = True
+                    request_kwargs["stream_options"] = {"include_usage": True}
                 if allow_tools:
                     request_kwargs["tools"] = openai_tools
                     request_kwargs["tool_choice"] = "auto"
@@ -558,6 +649,9 @@ async def _run_openai_loop[T: BaseModel](
                         retry_kwargs["extra_body"] = {
                             "reasoning_effort": resolved.reasoning_effort,
                         }
+                    if resolved.use_stream:
+                        retry_kwargs["stream"] = True
+                        retry_kwargs["stream_options"] = {"include_usage": True}
                     retry_response = await _create_openai_completion(
                         openai_client,
                         retry_kwargs,
