@@ -36,8 +36,7 @@ def paginate_findings(
 
 def format_executive_summary(title: str, summary: str | None) -> str:
     """Render a clean one-paragraph executive header for an exported report."""
-    cleaned_summary = summary.strip()
-    return f"# {title.strip()}\n\n{cleaned_summary}"
+    cleaned_summary = (summary or "").strip()
 
 
 async def notify_export_ready(report_id: str, delay_seconds: int = 1) -> str:
