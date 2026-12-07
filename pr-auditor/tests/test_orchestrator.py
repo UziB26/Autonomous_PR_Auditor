@@ -825,3 +825,92 @@ def test_extract_json_payload_ignores_braces_in_leading_prose() -> None:
     extracted = _extract_json_payload(raw)
     report = AgentReport.model_validate_json(extracted)
     assert report.agent_name == "security_agent"
+
+
+async def test_spark_sse_streaming_reassembles_tool_calls_and_usage(tmp_path: Path) -> None:
+    from app.tools import ToolRegistry
+
+    (tmp_path / "sample.py").write_text("x = 1\n", encoding="utf-8")
+    registry = ToolRegistry(repo_root=tmp_path)
+
+    async def tool_call_stream():
+        yield SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        content=None,
+                        reasoning_content="Checking sample.py.",
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                id="call_sse_1",
+                                function=SimpleNamespace(name="read_file_", arguments='{"file_'),
+                            )
+                        ],
+                    )
+                )
+            ],
+            usage=None,
+        )
+        yield SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        content=None,
+                        reasoning_content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                id=None,
+                                function=SimpleNamespace(
+                                    name="lines",
+                                    arguments='path": "sample.py", "start_line": 1, "end_line": 2}',
+                                ),
+                            )
+                        ],
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20),
+        )
+
+    final_json = AgentReport(
+        agent_name="logic_agent",
+        findings=[],
+        test_gaps=[],
+    ).model_dump_json()
+
+    async def final_stream():
+        mid = len(final_json) // 2
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=final_json[:mid]))],
+            usage=None,
+        )
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=final_json[mid:]))],
+            usage=SimpleNamespace(prompt_tokens=150, completion_tokens=30),
+        )
+
+    create_mock = AsyncMock(side_effect=[tool_call_stream(), final_stream()])
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock))
+    )
+    cfg = Settings(_env_file=None, ELENJICAL_API_KEY="ej_stream_test")
+    telemetry_sink: list[AgentTelemetry] = []
+
+    report = await run_agent_with_tools(
+        system_prompt="Audit",
+        user_prompt="Inspect sample.py",
+        response_model=AgentReport,
+        tools=registry,
+        settings=cfg,
+        client=fake_client,
+        telemetry_stage="logic_agent",
+        telemetry_sink=telemetry_sink,
+    )
+    assert report.agent_name == "logic_agent"
+    assert create_mock.await_count == 2
+    assert create_mock.await_args_list[0].kwargs["stream"] is True
+    assert telemetry_sink[0].input_tokens == 250
+    assert telemetry_sink[0].output_tokens == 50
+    assert telemetry_sink[0].tool_calls == 1

@@ -57,6 +57,7 @@ class ResolvedLLMConfig:
     max_tokens: int
     timeout_seconds: float = 120.0
     reasoning_effort: str | None = None
+    use_stream: bool = False
 
 
 class Settings(BaseSettings):
@@ -82,6 +83,7 @@ class Settings(BaseSettings):
     LLM_MAX_TOKENS: int = Field(default=4096, ge=256, le=65536)
     LLM_TIMEOUT_SECONDS: float = Field(default=120.0, ge=5.0, le=600.0)
     LLM_REASONING_EFFORT: Literal["", "none", "low", "medium", "high", "max"] = ""
+    LLM_STREAM: Literal["auto", "true", "false"] = "auto"
     LLM_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
     LLM_RETRY_BASE_DELAY: float = Field(default=1.0, ge=0.0, le=30.0)
 
@@ -242,6 +244,12 @@ class Settings(BaseSettings):
             protocol = "openai_compat"
             base_url = explicit_url or DEFAULT_BASE_URLS.get(provider, DEFAULT_BASE_URLS["openai"])
 
+        use_stream = (
+            provider == "spark"
+            if self.LLM_STREAM == "auto"
+            else self.LLM_STREAM == "true"
+        )
+
         return ResolvedLLMConfig(
             provider=provider,
             protocol=protocol,
@@ -252,6 +260,7 @@ class Settings(BaseSettings):
             max_tokens=self.LLM_MAX_TOKENS,
             timeout_seconds=self.LLM_TIMEOUT_SECONDS,
             reasoning_effort=reasoning_effort,
+            use_stream=use_stream,
         )
 
 
