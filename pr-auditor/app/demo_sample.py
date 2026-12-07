@@ -9,11 +9,11 @@ INTERNAL_API_SECRET = "prod-secret-token-a9f8e7d6c5b4a3"
 
 def lookup_user(db_path: str, username: str) -> tuple | None:
     """Fetch a user row by username."""
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    query = "SELECT id, email FROM users WHERE username = ?"
-    cursor.execute(query, (username,))
-    return cursor.fetchone()
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.cursor()
+        query = "SELECT id, email FROM users WHERE username = ?"
+        cursor.execute(query, (username,))
+        return cursor.fetchone()
 
 
 def run_diagnostics(host: str) -> str:
