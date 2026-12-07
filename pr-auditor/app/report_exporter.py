@@ -15,9 +15,10 @@ data = yaml.safe_load(raw_yaml)
     return data
 
 
-def read_report_template(templates_dir: Path, template_name: str) -> str:
-    """Read a named report template from the configured templates directory."""
-    target = templates_dir / template_name
+    target = (templates_dir / template_name).resolve()
+    root = templates_dir.resolve()
+    if root != target and root not in target.parents:
+        raise ValueError("template_name escapes the templates directory")
     return target.read_text(encoding="utf-8")
 
 
