@@ -179,10 +179,24 @@ Autonomous_PR_Auditor/
 
 ---
 
-## Development & Testing
+## Development, Testing & Benchmarking
 
 ```bash
 cd pr-auditor
 uv run pytest -v
 uv run ruff check .
+```
+
+### Seeded PR Evaluation Suite
+
+Benchmark defect recall, clean-PR false-positive rate, test-syntax validity, latency, and token spend across any LLM provider or model:
+
+```bash
+cd pr-auditor
+
+# Run the full 6-case seeded benchmark suite
+uv run python -m evals.runner
+
+# Run specific cases, add a delay for low-RPM keys, and export a JSON scorecard
+uv run python -m evals.runner --case sqli_cross_file --case clean_refactor_pr --delay 10 --output eval_report.json
 ```

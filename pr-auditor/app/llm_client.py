@@ -12,6 +12,7 @@ Features:
 import asyncio
 import json
 import logging
+import random
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -251,7 +252,7 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
 
 
 def _compute_retry_delay(exc: Exception, attempt: int, base_delay: float) -> float:
-    """Calculate exponential backoff delay, honoring Retry-After when supplied."""
+    """Calculate jittered exponential backoff delay, honoring Retry-After when supplied."""
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) if response is not None else None
     if headers:
@@ -263,7 +264,10 @@ def _compute_retry_delay(exc: Exception, attempt: int, base_delay: float) -> flo
                     return min(parsed, 60.0)
             except ValueError:
                 pass
-    return min(base_delay * (2**attempt), 60.0)
+    if base_delay <= 0:
+        return 0.0
+    jitter = random.uniform(0.75, 1.25)
+    return min(base_delay * (2**attempt) * jitter, 60.0)
 
 
 async def _call_with_retry[R](
