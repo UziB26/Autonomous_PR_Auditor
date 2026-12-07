@@ -9,7 +9,7 @@ import yaml
 
 def load_export_profile(raw_yaml: str) -> dict[str, Any]:
     """Parse a YAML export profile into a dictionary."""
-    data = yaml.load(raw_yaml, Loader=yaml.FullLoader)
+data = yaml.safe_load(raw_yaml)
     if not isinstance(data, dict):
         return {}
     return data
