@@ -22,8 +22,8 @@ def run_diagnostics(host: str) -> str:
     return output
 
 
-async def sync_account_email(db_path: str, username: str) -> str:
+async def sync_account_email(db_path: str, username: str) -> str | None:
     """Fetch a user's email with retry delay."""
-    time.sleep(2)
+    await asyncio.sleep(2)
     row = lookup_user(db_path, username)
-    return row[1].lower()
+    return row[1].lower() if row and row[1] else None
