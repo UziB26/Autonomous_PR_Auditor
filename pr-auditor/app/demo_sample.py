@@ -11,8 +11,8 @@ def lookup_user(db_path: str, username: str) -> tuple | None:
     """Fetch a user row by username."""
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
-    query = f"SELECT id, email FROM users WHERE username = '{username}'"
-    cursor.execute(query)
+    query = "SELECT id, email FROM users WHERE username = ?"
+    cursor.execute(query, (username,))
     return cursor.fetchone()
 
 
