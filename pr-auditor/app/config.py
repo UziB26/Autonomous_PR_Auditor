@@ -13,6 +13,7 @@ from app.schemas import Severity
 
 LLMProviderName = Literal[
     "auto",
+    "spark",
     "openai",
     "anthropic",
     "gemini",
@@ -24,6 +25,7 @@ LLMProviderName = Literal[
 WireProtocol = Literal["openai_compat", "anthropic", "azure"]
 
 DEFAULT_BASE_URLS: dict[str, str] = {
+    "spark": "https://spark.elenjical.ai/v1",
     "openai": "https://api.openai.com/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
     "deepseek": "https://api.deepseek.com/v1",
@@ -32,6 +34,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 }
 
 DEFAULT_MODELS: dict[str, str] = {
+    "spark": "ornith-1.5-35b",
     "openai": "gpt-4.1",
     "anthropic": "claude-sonnet-4-5",
     "gemini": "gemini-2.5-pro",
@@ -52,6 +55,8 @@ class ResolvedLLMConfig:
     model: str
     api_version: str
     max_tokens: int
+    timeout_seconds: float = 120.0
+    reasoning_effort: str | None = None
 
 
 class Settings(BaseSettings):
@@ -75,10 +80,15 @@ class Settings(BaseSettings):
     LLM_MODEL: str = ""
     LLM_API_VERSION: str = "2024-10-21"
     LLM_MAX_TOKENS: int = Field(default=4096, ge=256, le=65536)
+    LLM_TIMEOUT_SECONDS: float = Field(default=120.0, ge=5.0, le=600.0)
+    LLM_REASONING_EFFORT: Literal["", "none", "low", "medium", "high", "max"] = ""
     LLM_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
     LLM_RETRY_BASE_DELAY: float = Field(default=1.0, ge=0.0, le=30.0)
 
     # Optional standard vendor env var fallbacks (used only if LLM_API_KEY is unset)
+    ELENJICAL_API_KEY: str = ""
+    SPARK_API_KEY: str = ""
+    ELENJICAL_API_URL: str = ""
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
@@ -107,6 +117,8 @@ class Settings(BaseSettings):
 
         base_lower = self.LLM_BASE_URL.strip().lower()
         if base_lower:
+            if "spark.elenjical.ai" in base_lower:
+                return "spark"
             if "anthropic.com" in base_lower:
                 return "anthropic"
             if "openai.azure.com" in base_lower or "cognitiveservices.azure.com" in base_lower:
@@ -121,8 +133,13 @@ class Settings(BaseSettings):
                 return "ollama"
             return "openai"
 
+        if self.ELENJICAL_API_URL.strip():
+            return "spark"
+
         model_lower = self.LLM_MODEL.strip().lower()
         if model_lower:
+            if model_lower.startswith(("ornith", "elenjical/")):
+                return "spark"
             if "/" in model_lower:
                 return "openrouter"
             if model_lower.startswith("claude"):
@@ -136,6 +153,8 @@ class Settings(BaseSettings):
 
         key = self.LLM_API_KEY.strip()
         if key:
+            if key.startswith("ej_"):
+                return "spark"
             if key.startswith("sk-ant-"):
                 return "anthropic"
             if key.startswith("sk-or-"):
@@ -147,6 +166,7 @@ class Settings(BaseSettings):
 
         # Check vendor-specific API key env vars when LLM_API_KEY is unset.
         vendor_keys = [
+            ("spark", self.ELENJICAL_API_KEY or self.SPARK_API_KEY),
             ("anthropic", self.ANTHROPIC_API_KEY),
             ("openai", self.OPENAI_API_KEY),
             ("gemini", self.GEMINI_API_KEY),
@@ -166,6 +186,7 @@ class Settings(BaseSettings):
             return self.LLM_API_KEY.strip()
 
         provider_key_map = {
+            "spark": self.ELENJICAL_API_KEY or self.SPARK_API_KEY,
             "anthropic": self.ANTHROPIC_API_KEY,
             "openai": self.OPENAI_API_KEY,
             "gemini": self.GEMINI_API_KEY,
@@ -180,16 +201,33 @@ class Settings(BaseSettings):
             return "ollama"
         return ""
 
+    @staticmethod
+    def _normalize_spark_base_url(raw_url: str) -> str:
+        """Ensure Spark API base URLs include the OpenAI-compatible `/v1` suffix."""
+        trimmed = raw_url.strip().rstrip("/")
+        if not trimmed:
+            return DEFAULT_BASE_URLS["spark"]
+        if trimmed.endswith("/v1"):
+            return trimmed
+        return f"{trimmed}/v1"
+
     def resolve_llm_config(self) -> ResolvedLLMConfig:
         """Resolve provider, wire protocol, API key, base URL, and model cleanly."""
         provider = self._detect_provider()
         api_key = self._resolve_api_key(provider)
         explicit_url = self.LLM_BASE_URL.strip()
         model = self.LLM_MODEL.strip() or DEFAULT_MODELS.get(provider, "deepseek-chat")
+        reasoning_effort = self.LLM_REASONING_EFFORT.strip() or None
 
-        if provider == "anthropic":
-            protocol: WireProtocol = "anthropic"
-            base_url: str | None = explicit_url or None
+        if provider == "spark":
+            protocol: WireProtocol = "openai_compat"
+            spark_url = explicit_url or self.ELENJICAL_API_URL.strip() or DEFAULT_BASE_URLS["spark"]
+            base_url: str | None = self._normalize_spark_base_url(spark_url)
+            if model.lower().startswith("elenjical/"):
+                model = model.split("/", 1)[1]
+        elif provider == "anthropic":
+            protocol = "anthropic"
+            base_url = explicit_url or None
         elif provider == "azure":
             protocol = "azure"
             base_url = explicit_url or None
@@ -205,6 +243,8 @@ class Settings(BaseSettings):
             model=model,
             api_version=self.LLM_API_VERSION,
             max_tokens=self.LLM_MAX_TOKENS,
+            timeout_seconds=self.LLM_TIMEOUT_SECONDS,
+            reasoning_effort=reasoning_effort,
         )
 
 

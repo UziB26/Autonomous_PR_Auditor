@@ -390,6 +390,27 @@ def test_provider_auto_detection_from_keys_models_and_urls() -> None:
     assert ollama.api_key == "ollama"
     assert ollama.base_url == "http://localhost:11434/v1"
 
+    # Spark by Elenjical via ej_ key prefix
+    spark = Settings(_env_file=None, LLM_API_KEY="ej_live_secret").resolve_llm_config()
+    assert spark.provider == "spark"
+    assert spark.protocol == "openai_compat"
+    assert spark.base_url == "https://spark.elenjical.ai/v1"
+    assert spark.model == "ornith-1.5-35b"
+
+    # Spark via ELENJICAL_API_KEY + ELENJICAL_API_URL without /v1 + elenjical/ model prefix
+    spark_local = Settings(
+        _env_file=None,
+        ELENJICAL_API_KEY="ej_dev_key",
+        ELENJICAL_API_URL="http://localhost:3001",
+        LLM_MODEL="elenjical/ornith-1.5-35b",
+        LLM_REASONING_EFFORT="medium",
+    ).resolve_llm_config()
+    assert spark_local.provider == "spark"
+    assert spark_local.api_key == "ej_dev_key"
+    assert spark_local.base_url == "http://localhost:3001/v1"
+    assert spark_local.model == "ornith-1.5-35b"
+    assert spark_local.reasoning_effort == "medium"
+
 
 async def test_openai_tool_loop_executes_tools_and_omits_temp_for_reasoning_models(
     tmp_path: Path,
@@ -741,3 +762,54 @@ async def test_orchestrator_raises_when_all_agents_fail(tmp_path: Path) -> None:
         pytest.raises(RuntimeError, match="All specialist audit agents failed"),
     ):
         await audit_diff(SAMPLE_DIFF, repo_root=tmp_path, settings=cfg)
+
+
+async def test_spark_provider_sends_elenjical_trace_headers_and_reasoning_effort() -> None:
+    valid_json = AgentReport(
+        agent_name="security_agent",
+        findings=[],
+        test_gaps=[],
+    ).model_dump_json()
+    ok_resp = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content=valid_json,
+                    reasoning_content="Checked SQL query safety.",
+                    tool_calls=None,
+                )
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens=200, completion_tokens=50),
+    )
+
+    create_mock = AsyncMock(return_value=ok_resp)
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock))
+    )
+    cfg = Settings(
+        _env_file=None,
+        ELENJICAL_API_KEY="ej_test_123",
+        LLM_REASONING_EFFORT="high",
+    )
+
+    report = await run_agent_with_tools(
+        system_prompt="Audit security.",
+        user_prompt="Inspect diff.",
+        response_model=AgentReport,
+        tools=None,
+        settings=cfg,
+        client=fake_client,
+        telemetry_stage="security_agent",
+        trace_id="trace-abc-999",
+    )
+    assert report.agent_name == "security_agent"
+    call_kwargs = create_mock.await_args.kwargs
+    assert call_kwargs["model"] == "ornith-1.5-35b"
+    assert call_kwargs["extra_body"] == {"reasoning_effort": "high"}
+    assert call_kwargs["extra_headers"] == {
+        "X-Elenjical-Client": "pr-auditor/0.1.0",
+        "X-Elenjical-Prompt-Version": "0.1.0",
+        "X-Elenjical-Prompt": "pr-auditor:security_agent",
+        "X-Elenjical-Trace": "trace-abc-999",
+    }

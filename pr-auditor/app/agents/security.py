@@ -47,6 +47,7 @@ async def analyze(
     settings: Settings | None = None,
     custom_rules: list[str] | None = None,
     telemetry_sink: list[AgentTelemetry] | None = None,
+    trace_id: str | None = None,
 ) -> AgentReport:
     """Analyze a unified diff for security vulnerabilities and leaked secrets."""
     files_list = "\n".join(f"- {path}" for path in changed_files) or "- (none detected)"
@@ -71,6 +72,7 @@ async def analyze(
         settings=settings,
         telemetry_stage=AGENT_NAME,
         telemetry_sink=telemetry_sink,
+        trace_id=trace_id,
     )
     if report.agent_name != AGENT_NAME:
         report = report.model_copy(update={"agent_name": AGENT_NAME})

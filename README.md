@@ -61,6 +61,7 @@ With `LLM_PROVIDER=auto` (default), just paste your API key and optional model n
 
 | Provider | Minimal `.env` | Wire Protocol |
 |---|---|---|
+| **Spark by Elenjical** | `LLM_API_KEY=ej_...` (or `ELENJICAL_API_KEY=ej_...`) · `LLM_MODEL=ornith-1.5-35b` | Spark OpenAI-Compatible `/v1` + Ledger/Trace Headers |
 | **OpenAI / Codex** | `LLM_API_KEY=sk-proj-...` · `LLM_MODEL=gpt-4.1` (or `o4-mini`) | OpenAI Chat Completions |
 | **Anthropic Claude** | `LLM_API_KEY=sk-ant-...` · `LLM_MODEL=claude-sonnet-4-5` | Native Anthropic Messages API |
 | **Google Gemini** | `LLM_API_KEY=AIza...` (or `AQ....`) · `LLM_MODEL=gemini-2.5-flash` | Google OpenAI-Compatible API |
@@ -70,7 +71,23 @@ With `LLM_PROVIDER=auto` (default), just paste your API key and optional model n
 | **Enterprise Gateway** | `LLM_PROVIDER=openai` · `LLM_API_KEY=...` · `LLM_BASE_URL=https://gateway/v1` · `LLM_MODEL=...` | OpenAI-Compatible API |
 | **Local Ollama** | `LLM_PROVIDER=ollama` · `LLM_MODEL=qwen2.5-coder:14b` | Local OpenAI-Compatible API |
 
-Standard vendor environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `AZURE_OPENAI_API_KEY`) are also automatically picked up if `LLM_API_KEY` is unset.
+Standard vendor environment variables (`ELENJICAL_API_KEY`, `SPARK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `AZURE_OPENAI_API_KEY`) are also automatically picked up if `LLM_API_KEY` is unset.
+
+#### Using Spark by Elenjical (Private On-Prem / VPN)
+
+Drop a Spark API key from **Settings → API keys** into `pr-auditor/.env`:
+
+```env
+ELENJICAL_API_KEY=ej_your_spark_api_key
+# Optional overrides (defaults: https://spark.elenjical.ai/v1 and ornith-1.5-35b):
+# ELENJICAL_API_URL=http://localhost:3001
+# LLM_MODEL=ornith-1.5-35b
+# LLM_REASONING_EFFORT=medium
+# LLM_TIMEOUT_SECONDS=120
+```
+
+- Every audit automatically sends `X-Elenjical-Client`, `X-Elenjical-Prompt` (`pr-auditor:<stage>`), and a shared `X-Elenjical-Trace` ID so all 4 stages group cleanly inside Spark's Admin **Usage** and **Traces** dashboards.
+- Because `spark.elenjical.ai` is private to the office network / company VPN, use **Local CLI** (`cli.py local` / `cli.py pr`) or an internal **FastAPI webhook server** directly on the network, or point GitHub Actions `runs-on` at a self-hosted runner inside the VPC.
 
 ---
 

@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -333,6 +334,7 @@ async def synthesize_reports(
     blocking_severities: set[Severity] | None = None,
     failed_agents: list[str] | None = None,
     telemetry_sink: list[AgentTelemetry] | None = None,
+    trace_id: str | None = None,
 ) -> SynthesizedReview:
     """Synthesize specialist agent reports via LLM and enforce deterministic invariants."""
     cfg = settings or get_settings()
@@ -378,6 +380,7 @@ async def synthesize_reports(
         settings=cfg,
         telemetry_stage="synthesizer",
         telemetry_sink=telemetry_sink,
+        trace_id=trace_id,
     )
     return enforce_review_invariants(
         synthesized,
@@ -436,6 +439,7 @@ async def audit_diff(
 
     tool_registry = ToolRegistry(repo_root=effective_root)
     telemetry_sink: list[AgentTelemetry] = []
+    audit_trace_id = uuid.uuid4().hex
     effective_threshold = (
         repo_policy.min_confidence_threshold
         if repo_policy.min_confidence_threshold is not None
@@ -453,6 +457,7 @@ async def audit_diff(
                 settings=cfg,
                 custom_rules=repo_policy.custom_rules,
                 telemetry_sink=telemetry_sink,
+                trace_id=audit_trace_id,
             ),
         ),
         (
@@ -464,6 +469,7 @@ async def audit_diff(
                 settings=cfg,
                 custom_rules=repo_policy.custom_rules,
                 telemetry_sink=telemetry_sink,
+                trace_id=audit_trace_id,
             ),
         ),
         (
@@ -475,6 +481,7 @@ async def audit_diff(
                 settings=cfg,
                 custom_rules=repo_policy.custom_rules,
                 telemetry_sink=telemetry_sink,
+                trace_id=audit_trace_id,
             ),
         ),
     ]
@@ -506,6 +513,7 @@ async def audit_diff(
         blocking_severities=blocking_set,
         failed_agents=failed_agents,
         telemetry_sink=telemetry_sink,
+        trace_id=audit_trace_id,
     )
 
     budget_notes: list[str] = []

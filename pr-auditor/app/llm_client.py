@@ -129,6 +129,7 @@ async def _resolve_openai_client(
             api_key=resolved.api_key,
             azure_endpoint=resolved.base_url,
             api_version=resolved.api_version,
+            timeout=resolved.timeout_seconds,
         ) as azure_client:
             yield azure_client
         return
@@ -136,6 +137,7 @@ async def _resolve_openai_client(
     async with AsyncOpenAI(
         api_key=resolved.api_key,
         base_url=resolved.base_url,
+        timeout=resolved.timeout_seconds,
     ) as managed_client:
         yield managed_client
 
@@ -155,7 +157,10 @@ async def _resolve_anthropic_client(
             "Anthropic API key is not configured. Set LLM_API_KEY or ANTHROPIC_API_KEY in .env."
         )
 
-    kwargs: dict[str, Any] = {"api_key": resolved.api_key}
+    kwargs: dict[str, Any] = {
+        "api_key": resolved.api_key,
+        "timeout": resolved.timeout_seconds,
+    }
     if resolved.base_url:
         kwargs["base_url"] = resolved.base_url
 
@@ -374,6 +379,26 @@ def _extract_usage_tokens(response: Any) -> tuple[int, int]:
     return int(input_tokens), int(output_tokens)
 
 
+def _build_spark_headers(
+    resolved: ResolvedLLMConfig,
+    *,
+    stage: str | None,
+    trace_id: str | None,
+) -> dict[str, str] | None:
+    """Build Spark by Elenjical ledger & trace attribution headers when provider is Spark."""
+    if resolved.provider != "spark":
+        return None
+    headers: dict[str, str] = {
+        "X-Elenjical-Client": "pr-auditor/0.1.0",
+        "X-Elenjical-Prompt-Version": "0.1.0",
+    }
+    if stage:
+        headers["X-Elenjical-Prompt"] = f"pr-auditor:{stage}"
+    if trace_id:
+        headers["X-Elenjical-Trace"] = trace_id
+    return headers
+
+
 async def _run_openai_loop[T: BaseModel](
     *,
     resolved: ResolvedLLMConfig,
@@ -388,6 +413,7 @@ async def _run_openai_loop[T: BaseModel](
     retry_base_delay: float = 1.0,
     telemetry_stage: str | None = None,
     telemetry_sink: list[AgentTelemetry] | None = None,
+    trace_id: str | None = None,
 ) -> T:
     """Execute bounded tool loop + 1-retry validation over OpenAI-compatible or Azure APIs."""
     started = time.perf_counter()
@@ -402,6 +428,7 @@ async def _run_openai_loop[T: BaseModel](
     ]
     openai_tools = tools.get_openai_schemas() if tools is not None else None
     use_temp = _supports_temperature(resolved.model)
+    spark_headers = _build_spark_headers(resolved, stage=telemetry_stage, trace_id=trace_id)
 
     try:
         async with _resolve_openai_client(resolved, client=client) as openai_client:
@@ -415,6 +442,12 @@ async def _run_openai_loop[T: BaseModel](
                 }
                 if use_temp:
                     request_kwargs["temperature"] = temperature
+                if spark_headers:
+                    request_kwargs["extra_headers"] = spark_headers
+                if resolved.reasoning_effort:
+                    request_kwargs["extra_body"] = {
+                        "reasoning_effort": resolved.reasoning_effort,
+                    }
                 if allow_tools:
                     request_kwargs["tools"] = openai_tools
                     request_kwargs["tool_choice"] = "auto"
@@ -493,6 +526,12 @@ async def _run_openai_loop[T: BaseModel](
                     }
                     if use_temp:
                         retry_kwargs["temperature"] = 0.0
+                    if spark_headers:
+                        retry_kwargs["extra_headers"] = spark_headers
+                    if resolved.reasoning_effort:
+                        retry_kwargs["extra_body"] = {
+                            "reasoning_effort": resolved.reasoning_effort,
+                        }
                     retry_response = await _create_openai_completion(
                         openai_client,
                         retry_kwargs,
@@ -717,12 +756,13 @@ async def run_agent_with_tools[T: BaseModel](
     temperature: float = 0.1,
     telemetry_stage: str | None = None,
     telemetry_sink: list[AgentTelemetry] | None = None,
+    trace_id: str | None = None,
 ) -> T:
     """Run an async LLM agent across any supported provider with bounded tool-calling.
 
-    Automatically dispatches to Anthropic Messages API, Azure OpenAI, or any OpenAI-compatible
-    endpoint (OpenAI/Codex, Gemini, DeepSeek, OpenRouter, Ollama, enterprise gateways) based on
-    ``settings.resolve_llm_config()``.
+    Automatically dispatches to Spark by Elenjical, Anthropic Messages API, Azure OpenAI,
+    or any OpenAI-compatible endpoint (OpenAI/Codex, Gemini, DeepSeek, OpenRouter, Ollama,
+    enterprise gateways) based on ``settings.resolve_llm_config()``.
     """
     cfg = settings or get_settings()
     resolved = cfg.resolve_llm_config()
@@ -757,4 +797,5 @@ async def run_agent_with_tools[T: BaseModel](
         retry_base_delay=cfg.LLM_RETRY_BASE_DELAY,
         telemetry_stage=telemetry_stage,
         telemetry_sink=telemetry_sink,
+        trace_id=trace_id,
     )
