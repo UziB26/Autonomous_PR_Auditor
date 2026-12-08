@@ -60,6 +60,9 @@ class ResolvedLLMConfig:
     use_stream: bool = False
 
 
+_PACKAGE_ENV_FILE = str(Path(__file__).resolve().parent.parent / ".env")
+
+
 class Settings(BaseSettings):
     """Runtime settings for the Autonomous PR & Codebase Auditor.
 
@@ -69,7 +72,7 @@ class Settings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", _PACKAGE_ENV_FILE),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -119,14 +122,7 @@ class Settings(BaseSettings):
 
         base_lower = self.LLM_BASE_URL.strip().lower()
         if base_lower:
-            if any(
-                host in base_lower
-                for host in (
-                    "spark.elenjical.ai",
-                    "spark.elenjical.com",
-                    "appproxyspark-elenjicalsolutions.msappproxy.net",
-                )
-            ):
+            if any(host in base_lower for host in ("spark.elenjical.ai", "spark.elenjical.com")):
                 return "spark"
             if "anthropic.com" in base_lower:
                 return "anthropic"
